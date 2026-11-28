@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Threading;
 using ShimmerAPI;
 
@@ -120,8 +121,10 @@ namespace ShimmerApiHil
     public sealed class Link : IDisposable
     {
         /// <summary>The configuration every item streams with, as the Android HIL's: accel only (the
-        /// low-noise accel on a Shimmer3, the LSM6DSV's on a Shimmer3R) at 256 Hz.</summary>
-        public const double RateHz = 256.0;
+        /// low-noise accel on a Shimmer3, the LSM6DSV's on a Shimmer3R) at <see cref="RateHz"/>.</summary>
+        public const double DefaultRateHz = 256.0;
+        /// <summary>The rate every item streams at: <see cref="DefaultRateHz"/>, or the run's --rate.</summary>
+        public static double RateHz = DefaultRateHz;
         const int AccelOnly = (int)ShimmerBluetooth.SensorBitmapShimmer3.SENSOR_A_ACCEL;
         public const int CallTimeoutMs = 10000;
         const int ConnectTimeoutMs = 45000;
@@ -143,6 +146,18 @@ namespace ShimmerApiHil
             get { return Volatile.Read(ref connectionLost); }
         }
 
+        /// <summary>Run on a thread of its own when the API first reports Connected, while Connect()
+        /// may still be running, as an application reacting to the state change would. See
+        /// <see cref="Open"/>.</summary>
+        Action<Link> onFirstConnected;
+        int firstConnectedFired;
+        Thread firstConnectedThread;
+        /// <summary>What <see cref="onFirstConnected"/> threw, if anything.</summary>
+        public Exception FirstConnectedError;
+        /// <summary>When the API first reported Connected, and when Connect() returned, in the case's
+        /// seconds.</summary>
+        public double ConnectedAt = double.NaN, ConnectReturnedAt = double.NaN;
+
         Link(Case c, ShimmerLogAndStream device)
         {
             this.c = c;
@@ -152,7 +167,9 @@ namespace ShimmerApiHil
 
         /// <summary>Opens a link to the case's unit over its transport, and waits until the API says
         /// it is connected.</summary>
-        public static Link Open(Case c)
+        /// <param name="onFirstConnected">if given, run on its own thread as soon as the API first
+        /// reports Connected. It may leave the API streaming by the time Connect() returns.</param>
+        public static Link Open(Case c, Action<Link> onFirstConnected = null)
         {
             ShimmerLogAndStream device;
             if (c.Transport == "classic")
@@ -171,10 +188,13 @@ namespace ShimmerApiHil
                 device = new ShimmerLogAndStream32FeetBLE(c.Unit.Name, c.Unit.Mac.ToLowerInvariant(), version);
             }
             var link = new Link(c, device);
+            link.onFirstConnected = onFirstConnected;
             try
             {
                 link.Call("Connect", () => device.Connect(), ConnectTimeoutMs);
-                if (device.GetState() != ShimmerBluetooth.SHIMMER_STATE_CONNECTED)
+                link.ConnectReturnedAt = c.Now;
+                bool streamingAlready = onFirstConnected != null && device.GetState() == ShimmerBluetooth.SHIMMER_STATE_STREAMING;
+                if (device.GetState() != ShimmerBluetooth.SHIMMER_STATE_CONNECTED && !streamingAlready)
                 {
                     throw new HilFailure(string.Format("did not connect over {0} (the API's state is {1})", c.Transport, device.GetStateString()));
                 }
@@ -204,6 +224,32 @@ namespace ShimmerApiHil
         }
 
         /// <summary>
+        /// Why the unit will not log to its SD card, or null if nothing says it won't, as the Android
+        /// HIL's ShimmerSession.whyCannotLog. Docked, or on USB (Shimmer3R), the firmware ACKs a start
+        /// of logging and then ignores it (LogAndStream v1.01.002 on Shimmer3, v1.01.004 on Shimmer3R).
+        /// Taken from the status the connect read: bit 0 of its first byte is docked, and bit 0 of a
+        /// Shimmer3R's second byte is USB plugged in.
+        /// </summary>
+        public string WhyCannotLog()
+        {
+            if (Device.CurrentDockStatus)
+            {
+                return "the unit reports itself docked";
+            }
+            // The API keeps the USB bit in a protected field with no getter
+            FieldInfo usb = typeof(ShimmerLogAndStream).GetField("currentUsbState", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (usb == null)
+            {
+                throw new HilFailure("the suite cannot read the API's USB state: ShimmerLogAndStream.currentUsbState is gone");
+            }
+            if ((ShimmerLogAndStream.UsbState)usb.GetValue(Device) == ShimmerLogAndStream.UsbState.Plugged)
+            {
+                return "the unit reports USB plugged in";
+            }
+            return null;
+        }
+
+        /// <summary>
         /// Accel only at <see cref="RateHz"/>, written as the console example does, and only when the
         /// unit's configuration differs: a unit left that way by an earlier run is not written again.
         /// That spares its flash, and keeps a BLE run off a Shimmer3 whose firmware can stop answering
@@ -215,7 +261,7 @@ namespace ShimmerApiHil
             long sensors = Device.GetEnabledSensors();
             if (Math.Abs(current - RateHz) < 0.01 && sensors == AccelOnly)
             {
-                c.Say("configuration is already accel only at 256 Hz: not written");
+                c.Say(string.Format(CultureInfo.InvariantCulture, "configuration is already accel only at {0} Hz: not written", RateHz));
                 return;
             }
             c.Say(string.Format(CultureInfo.InvariantCulture, "configuration is {0} Hz with sensors 0x{1:X}: writing accel only at {2} Hz", current, sensors, RateHz));
@@ -228,10 +274,15 @@ namespace ShimmerApiHil
             }
         }
 
+        /// <summary>How long the last <see cref="StartStreaming"/> took, from the call to the API
+        /// streaming: the start command's round trip.</summary>
+        public double LastStartMs;
+
         /// <summary>Starts streaming, and waits until the API is streaming: the start command's ACK
         /// was read.</summary>
         public void StartStreaming(bool andLog = false)
         {
+            var took = Stopwatch.StartNew();
             if (andLog)
             {
                 Call("StartStreamingandLog", () => Device.StartStreamingandLog());
@@ -244,6 +295,8 @@ namespace ShimmerApiHil
             {
                 throw new HilFailure("the API never reached Streaming after the start command (state " + Device.GetStateString() + "): its ACK was not seen");
             }
+            LastStartMs = took.Elapsed.TotalMilliseconds;
+            c.Say(string.Format(CultureInfo.InvariantCulture, "streaming {0:F0} ms after the start command", LastStartMs));
         }
 
         public void StopStreaming(bool andLog = false)
@@ -262,11 +315,19 @@ namespace ShimmerApiHil
             }
         }
 
-        /// <summary>Records what the API delivers for the given time, calling <paramref name="during"/>
-        /// once a second with the seconds elapsed.</summary>
-        public StreamChecks.Stream Record(double seconds, Action<int> during = null)
+        /// <summary>Waits for <see cref="onFirstConnected"/> to finish, if it ran.</summary>
+        public bool WaitFirstConnected(int timeoutMs)
         {
-            var stream = new StreamChecks.Stream(RateHz);
+            Thread thread = Volatile.Read(ref firstConnectedThread);
+            return thread == null || thread.Join(timeoutMs);
+        }
+
+        /// <summary>Records what the API delivers for the given time, calling <paramref name="during"/>
+        /// once a second with the seconds elapsed. The stream is judged against
+        /// <paramref name="rateHz"/>, or the run's rate.</summary>
+        public StreamChecks.Stream Record(double seconds, Action<int> during = null, double rateHz = 0)
+        {
+            var stream = new StreamChecks.Stream(rateHz > 0 ? rateHz : RateHz);
             c.Streams.Add(stream);
             lock (gate)
             {
@@ -374,6 +435,26 @@ namespace ShimmerApiHil
                     break;
                 case (int)ShimmerBluetooth.ShimmerIdentifier.MSG_IDENTIFIER_STATE_CHANGE:
                     c.Say("state: " + Device.GetStateString());
+                    if (onFirstConnected != null && Device.GetState() == ShimmerBluetooth.SHIMMER_STATE_CONNECTED
+                        && Interlocked.Exchange(ref firstConnectedFired, 1) == 0)
+                    {
+                        ConnectedAt = c.Now;
+                        var thread = new Thread(() =>
+                        {
+                            try
+                            {
+                                onFirstConnected(this);
+                            }
+                            catch (Exception error)
+                            {
+                                FirstConnectedError = error;
+                            }
+                        });
+                        thread.IsBackground = true;
+                        thread.Name = "hil on first Connected";
+                        Volatile.Write(ref firstConnectedThread, thread);
+                        thread.Start();
+                    }
                     break;
                 case (int)ShimmerBluetooth.ShimmerIdentifier.MSG_IDENTIFIER_NOTIFICATION_MESSAGE:
                     string message = Convert.ToString(e.getObject());

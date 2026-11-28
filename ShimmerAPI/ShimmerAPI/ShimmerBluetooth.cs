@@ -183,6 +183,8 @@ namespace ShimmerAPI
         protected long EnabledSensors;
         protected long DerivedSensors;
         protected ObjectCluster KeepObjectCluster = null; // this is to keep the packet for one byte, just incase there is a dropped packet
+        /// <summary>The timestamp state from before KeepObjectCluster was built: what DiscardKeptPacket puts back.</summary>
+        TimestampState KeepTimestampState;
         public double[,] AlignmentMatrixAccel = new double[3, 3] { { -1, 0, 0 }, { 0, -1, 0 }, { 0, 0, 1 } };
         public double[,] SensitivityMatrixAccel = new double[3, 3] { { 38, 0, 0 }, { 0, 38, 0 }, { 0, 0, 38 } };
         public double[,] OffsetVectorAccel = new double[3, 1] { { 2048 }, { 2048 }, { 2048 } };
@@ -1100,6 +1102,13 @@ namespace ShimmerAPI
                             }
                         }
                     }
+                    else
+                    {
+                        // The link did not open. A BLE link reports that by staying closed rather than by
+                        // throwing, so stop the read thread as for any failed connect, or it reads the
+                        // closed link for the life of the process (DEV-1314).
+                        throw new System.IO.IOException("The link did not open");
+                    }
                 }
                 catch
                 {
@@ -1324,6 +1333,21 @@ namespace ShimmerAPI
             OnNewEvent(newEventArgs);
         }
 
+        /// <summary>
+        /// Drops the packet held back for the next one's check (KeepObjectCluster). It has been built, so
+        /// its timestamp has already moved the unwrap: that is put back as it was before it. Otherwise a
+        /// misframed packet, whose timestamp is whatever bytes fell there, could add a wrap of 512 s to the
+        /// timeline of every packet after it (DEV-1274).
+        /// </summary>
+        protected void DiscardKeptPacket()
+        {
+            if (KeepObjectCluster != null)
+            {
+                RestoreTimestampState(KeepTimestampState);
+                KeepObjectCluster = null;
+            }
+        }
+
         public void ReadData()
         {
             List<byte> buffer = new List<byte>();
@@ -1367,7 +1391,11 @@ namespace ShimmerAPI
                                     List<byte> dataByte;
                                     dataByte = new List<byte>();
                                     int packetSize = PacketSize;
-                                    packetSize = packetSize + (int)BluetoothCRCMode;
+                                    // Read once: WriteCRCMode can change it from the caller's thread while
+                                    // this packet is being read, and the CRC check must use the size read here
+                                    // (DEV-1370)
+                                    BTCRCMode crcMode = BluetoothCRCMode;
+                                    packetSize = packetSize + (int)crcMode;
                                     if (UnalignedBytesReceived.Count > 0)
                                     {
                                         dataByte = UnalignedBytesReceived.ToArray().ToList<byte>();
@@ -1380,13 +1408,16 @@ namespace ShimmerAPI
                                     }
 
                                     bool check = true;
-                                    if (BluetoothCRCMode != BTCRCMode.OFF)
+                                    // Building the packet moves the timestamp unwrap; this is what to put
+                                    // back if the packet is thrown away later (DiscardKeptPacket)
+                                    TimestampState beforeThisPacket = CaptureTimestampState();
+                                    if (crcMode != BTCRCMode.OFF)
                                     {
                                         byte[] dataArray = dataByte.ToArray();
                                         byte[] fullPacket = new byte[dataArray.Length + 1];
                                         System.Array.Copy(dataArray, 0, fullPacket, 1, dataArray.Length);
                                         fullPacket[0] = (byte)PacketTypeShimmer2.DATA_PACKET;
-                                        check = CheckCrc(fullPacket, PacketSize + 1);
+                                        check = CheckCrc(fullPacket, PacketSize + 1, crcMode);
                                     }
                                     if (check)
                                     {
@@ -1414,8 +1445,9 @@ namespace ShimmerAPI
                                     // check if there was a previously received packet, if there is send that, as it is a packet without error (zero-zero test), each packet starts with zero
                                     if (KeepObjectCluster != null)
                                     {
-                                        //Check the time stamp
-                                        if (mEnableTimeStampAlignmentCheck)
+                                        //Check the time stamp. A packet whose CRC failed has no timestamp to
+                                        //check against, and the held packet's own CRC passed: deliver it
+                                        if (mEnableTimeStampAlignmentCheck && objectCluster != null)
                                         {
                                             if (packetTimeStampChecker(objectCluster.RawTimeStamp, KeepObjectCluster.RawTimeStamp))
                                             {
@@ -1425,8 +1457,13 @@ namespace ShimmerAPI
                                             else
                                             {
                                                 System.Console.WriteLine("Throwing Packet");
+                                                // Neither packet is delivered. Putting the unwrap back to before
+                                                // the held one undoes this one too, which was built after it
+                                                DiscardKeptPacket();
                                                 objectCluster = null;
 
+                                                // Out of step by a byte: a misframed stream can keep finding
+                                                // a 0x00 where the next packet should start
                                                 ReadByte();
                                             }
 
@@ -1443,6 +1480,7 @@ namespace ShimmerAPI
 
                                     }
                                     KeepObjectCluster = objectCluster;
+                                    KeepTimestampState = beforeThisPacket;
 
 
                                     buffer.Clear();
@@ -1467,7 +1505,7 @@ namespace ShimmerAPI
                                         byte c = (byte)ReadByte(); // get the next byte and pass it the ShimmerSDBT, this should be instreamcmd
                                         if (c != (byte)ShimmerBluetooth.PacketTypeShimmer3SDBT.INSTREAM_CMD_RESPONSE)
                                         {
-                                            KeepObjectCluster = null;
+                                            DiscardKeptPacket();
                                         }
                                         else
                                         {
@@ -1500,7 +1538,7 @@ namespace ShimmerAPI
                             default:
                                 System.Console.WriteLine("Misaligned ByteStream Detected");
                                 // If it gets here means the previous packet is invalid so make it null so it wont be added to the buffer
-                                KeepObjectCluster = null;
+                                DiscardKeptPacket();
                                 break;
                         }
                     }
@@ -1813,23 +1851,28 @@ namespace ShimmerAPI
                                     }
                                     RetrieveKinematicCalibrationParametersFromPacket(bufferbyte, (byte)PacketTypeShimmer3.WR_ACCEL_CALIBRATION_RESPONSE);
 
-                                    //Retrieve Alt Mag Cal Paramters if Shimmer 3
-                                    bufferbyte = new byte[21];
-                                    for (int p = 0; p < 21; p++)
+                                    //Only a Shimmer3R sends the alt accel and alt mag blocks. A Shimmer3 sends four
+                                    //blocks, so reading six took 42 bytes of the next reply (DEV-1137).
+                                    if (HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R)
                                     {
-                                        bufferbyte[p] = (byte)ReadByte();
+                                        //Retrieve Alt Accel Cal Paramters
+                                        bufferbyte = new byte[21];
+                                        for (int p = 0; p < 21; p++)
+                                        {
+                                            bufferbyte[p] = (byte)ReadByte();
 
+                                        }
+                                        RetrieveKinematicCalibrationParametersFromPacket(bufferbyte, (byte)PacketTypeShimmer3.ALT_ACCEL_CALIBRATION_RESPONSE);
+
+                                        //Retrieve Alt Mag Cal Paramters
+                                        bufferbyte = new byte[21];
+                                        for (int p = 0; p < 21; p++)
+                                        {
+                                            bufferbyte[p] = (byte)ReadByte();
+
+                                        }
+                                        RetrieveKinematicCalibrationParametersFromPacket(bufferbyte, (byte)PacketTypeShimmer3.ALT_MAG_CALIBRATION_RESPONSE);
                                     }
-                                    RetrieveKinematicCalibrationParametersFromPacket(bufferbyte, (byte)PacketTypeShimmer3.ALT_ACCEL_CALIBRATION_RESPONSE);
-
-                                    //Retrieve High G Accel Cal Paramters if Shimmer 3
-                                    bufferbyte = new byte[21];
-                                    for (int p = 0; p < 21; p++)
-                                    {
-                                        bufferbyte[p] = (byte)ReadByte();
-
-                                    }
-                                    RetrieveKinematicCalibrationParametersFromPacket(bufferbyte, (byte)PacketTypeShimmer3.ALT_MAG_CALIBRATION_RESPONSE);
 
                                 }
 
@@ -3721,6 +3764,14 @@ namespace ShimmerAPI
                         signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.HIGH_G_ACCELEROMETER_X;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
                     }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        //MPU-9150/9250 or ICM-20948 accelerometer: int16, big-endian (read from ACCEL_XOUT_H)
+                        signalDataTypeArray[i + 1] = "i16r";
+                        packetSize = packetSize + 2;
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_X;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
+                    }
                 }
                 else if ((byte)signalid[i] == (byte)0x15)
                 {
@@ -3729,6 +3780,13 @@ namespace ShimmerAPI
                         signalDataTypeArray[i + 1] = "i12*>";
                         packetSize = packetSize + 2;
                         signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.HIGH_G_ACCELEROMETER_Y;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
+                    }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        signalDataTypeArray[i + 1] = "i16r";
+                        packetSize = packetSize + 2;
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Y;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
                     }
                 }
@@ -3741,6 +3799,13 @@ namespace ShimmerAPI
                         signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.HIGH_G_ACCELEROMETER_Z;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
                     }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        signalDataTypeArray[i + 1] = "i16r";
+                        packetSize = packetSize + 2;
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Z;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT);
+                    }
                 }
                 else if ((byte)signalid[i] == (byte)0x17)
                 {
@@ -3748,6 +3813,14 @@ namespace ShimmerAPI
                     {
                         signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_X;
                         signalDataTypeArray[i + 1] = "i16"; //TBD; used Signal Datatype from Mag as placeholder
+                        packetSize = packetSize + 2;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
+                    }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        //AK8975/AK8963 or AK09916 magnetometer: int16, little-endian (read from HXL)
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_X;
+                        signalDataTypeArray[i + 1] = "i16";
                         packetSize = packetSize + 2;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
                     }
@@ -3761,6 +3834,13 @@ namespace ShimmerAPI
                         packetSize = packetSize + 2;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
                     }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Y;
+                        signalDataTypeArray[i + 1] = "i16";
+                        packetSize = packetSize + 2;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
+                    }
                 }
                 else if ((byte)signalid[i] == (byte)0x19)
                 {
@@ -3768,6 +3848,13 @@ namespace ShimmerAPI
                     {
                         signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Z;
                         signalDataTypeArray[i + 1] = "i16"; //TBD; used Signal Datatype from Mag as placeholder
+                        packetSize = packetSize + 2;
+                        enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
+                    }
+                    else if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                    {
+                        signalNameArray[i + 1] = Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Z;
+                        signalDataTypeArray[i + 1] = "i16";
                         packetSize = packetSize + 2;
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_MAG_ALT);
                     }
@@ -3994,6 +4081,11 @@ namespace ShimmerAPI
 
             if (HardwareVersion == (int)ShimmerVersion.SHIMMER3 || HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
             {
+                //A Shimmer3's alternative accel and mag are output uncalibrated and leave accelerometer[] and
+                //magnetometer[] alone, so on a Shimmer3 the orientation needs the LN or WR accel and the mag
+                bool orientationInputsCalibrated = HardwareVersion == (int)ShimmerVersion.SHIMMER3R
+                    || ((((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_A_ACCEL) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_D_ACCEL) > 0))
+                        && ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG) > 0));
                 if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_A_ACCEL) > 0))
                 {
                     int iAccelX = getSignalIndex(Shimmer3Configuration.SignalNames.LOW_NOISE_ACCELEROMETER_X); //find index
@@ -4048,7 +4140,19 @@ namespace ShimmerAPI
                     accelerometer[2] = datatemp[2];
 
                 }
-                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT) > 0))
+                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT) > 0) && HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                {
+                    //The MPU-9150/9250 or ICM-20948 accelerometer. The API holds no Shimmer3 calibration for it,
+                    //so it is output uncalibrated, and it does not stand in for the LN or WR accel in the
+                    //orientation below
+                    int iAccelX = getSignalIndex(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_X); //find index
+                    int iAccelY = getSignalIndex(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Y); //find index
+                    int iAccelZ = getSignalIndex(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Z); //find index
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_X, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iAccelX]);
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Y, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iAccelY]);
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALTERNATIVE_ACCELEROMETER_Z, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iAccelZ]);
+                }
+                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT) > 0) && HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
                 {
                     int iAccelX = getSignalIndex(Shimmer3Configuration.SignalNames.HIGH_G_ACCELEROMETER_X); //find index
                     int iAccelY = getSignalIndex(Shimmer3Configuration.SignalNames.HIGH_G_ACCELEROMETER_Y); //find index
@@ -4132,7 +4236,17 @@ namespace ShimmerAPI
                     magnetometer[1] = datatemp[1];
                     magnetometer[2] = datatemp[2];
                 }
-                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG_ALT) > 0))
+                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG_ALT) > 0) && HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                {
+                    //The AK8975/AK8963 or AK09916 magnetometer: uncalibrated, as the alternative accelerometer above
+                    int iMagX = getSignalIndex(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_X);
+                    int iMagY = getSignalIndex(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Y);
+                    int iMagZ = getSignalIndex(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Z);
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_X, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iMagX]);
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Y, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iMagY]);
+                    objectCluster.Add(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Z, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iMagZ]);
+                }
+                if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG_ALT) > 0) && HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
                 {
                     int iMagX = getSignalIndex(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_X);
                     int iMagY = getSignalIndex(Shimmer3Configuration.SignalNames.ALT_MAGNETOMETER_Y);
@@ -4645,7 +4759,7 @@ namespace ShimmerAPI
                 }
                 if ((((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_A_ACCEL) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_D_ACCEL) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT) > 0))
                  && ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_GYRO) > 0) && (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG_ALT) > 0))
-                 && Orientation3DEnabled)
+                 && Orientation3DEnabled && orientationInputsCalibrated)
                 {
                     if (OrientationAlgo == null)
                     {
@@ -7190,22 +7304,39 @@ namespace ShimmerAPI
             }
         }
         /// <summary>
-        /// This checks whether the time stamp has increased correctly
+        /// Whether a packet's timestamp follows its predecessor's as a correctly framed packet's does,
+        /// for the streaming alignment check (mEnableTimeStampAlignmentCheck, on for a Shimmer3R).
+        /// <para>
+        /// A correctly framed packet is ahead of its predecessor by a sampling period, give or take the
+        /// few ticks a Shimmer3R stamps the odd packet off the grid, or by a few periods when packets were
+        /// lost. A misframed one carries whatever bytes fell where its timestamp should be, which land in
+        /// a window of one second ahead about 0.2 % of the time. So any step forward within that window
+        /// passes: a second, or eight periods at a rate below 8 Hz.
+        /// </para>
+        /// <para>
+        /// It used to pass only a step within 5 % of one period. A Shimmer3R's off-grid stamp (137 ticks
+        /// at 256 Hz, whose period is 128) and every real gap failed, and each failure threw two correctly
+        /// framed packets away (DEV-1273).
+        /// </para>
         /// </summary>
         /// <param name="timeStamp2"> This is the most recent timestamp</param>
         /// <param name="timeStamp1"> this is the previously received timestamp</param>
-        /// <returns></returns>
+        /// <returns>true if the step is a plausible one forward; true as well before the sampling rate
+        /// is known, when there is nothing to judge it by</returns>
         public virtual bool packetTimeStampChecker(int timeStamp2, int timeStamp1)
         {
-            int upperLimit = ADCRawSamplingRateValue + (int)(ADCRawSamplingRateValue * 0.05);
-            int lowerLimit = ADCRawSamplingRateValue - (int)(ADCRawSamplingRateValue * 0.05);
-            if ((timeStamp2 - timeStamp1) < 0)
+            int period = ADCRawSamplingRateValue;
+            if (period <= 0)
             {
-                timeStamp2 = timeStamp2 + TimeStampPacketRawMaxValue;
-
+                return true;
             }
             int difference = timeStamp2 - timeStamp1;
-            if ((difference) > lowerLimit && (difference) < upperLimit)
+            if (difference < 0)
+            {
+                difference += TimeStampPacketRawMaxValue;
+            }
+            int window = Math.Max(32768, 8 * period);
+            if (difference > 0 && difference <= window)
             {
                 return true;
             }
@@ -8189,9 +8320,18 @@ namespace ShimmerAPI
 
         public bool CheckCrc(byte[] bufferTemp, int length)
         {
+            return CheckCrc(bufferTemp, length, BluetoothCRCMode);
+        }
+
+        /// <summary>
+        /// Checks the packet's CRC in the given mode: the mode the packet was read in, which can differ
+        /// from BluetoothCRCMode by the time the packet is checked (DEV-1370).
+        /// </summary>
+        public bool CheckCrc(byte[] bufferTemp, int length, BTCRCMode crcMode)
+        {
             byte[] crcCalc = ShimmerUartCrcCalc(bufferTemp, length);
 
-            if (BluetoothCRCMode == BTCRCMode.ONE_BYTE || BluetoothCRCMode == BTCRCMode.TWO_BYTE)
+            if (crcMode == BTCRCMode.ONE_BYTE || crcMode == BTCRCMode.TWO_BYTE)
             {
                 // + 1 as this is the location of the CRC's LSB
                 if (bufferTemp[PacketSize + 1] != crcCalc[0])
@@ -8200,7 +8340,7 @@ namespace ShimmerAPI
                 }
             }
 
-            if (BluetoothCRCMode == BTCRCMode.TWO_BYTE)
+            if (crcMode == BTCRCMode.TWO_BYTE)
             {
                 // + 2 as this is the location of the CRC's MSB
                 if (bufferTemp[PacketSize + 2] != crcCalc[1])
@@ -8378,6 +8518,11 @@ namespace ShimmerAPI
             public static readonly String HIGH_G_ACCELEROMETER_X = "High G Accelerometer X";
             public static readonly String HIGH_G_ACCELEROMETER_Y = "High G Accelerometer Y";
             public static readonly String HIGH_G_ACCELEROMETER_Z = "High G Accelerometer Z";
+            // Shimmer3 only: the MPU-9150/9250 or ICM-20948 accelerometer on channels 0x14-0x16, which the
+            // Shimmer3R uses for its high-g accelerometer
+            public static readonly String ALTERNATIVE_ACCELEROMETER_X = "Alternative Accelerometer X";
+            public static readonly String ALTERNATIVE_ACCELEROMETER_Y = "Alternative Accelerometer Y";
+            public static readonly String ALTERNATIVE_ACCELEROMETER_Z = "Alternative Accelerometer Z";
             public static readonly String MAGNETOMETER_X = "Magnetometer X";
             public static readonly String MAGNETOMETER_Y = "Magnetometer Y";
             public static readonly String MAGNETOMETER_Z = "Magnetometer Z";
