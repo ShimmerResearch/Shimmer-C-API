@@ -247,6 +247,84 @@ namespace ShimmerBluetoothTests
     }
 
     /// <summary>
+    /// Bit 29 from an SD file's header. It sits in derived byte 3, header byte 217, which the
+    /// Java driver and shimmer-host-core read only from LogAndStream v0.7.1 and SDLog v0.13.1 on
+    /// (isSupportedEightByteDerivedSensors). Older firmware has no such byte, and the header is
+    /// 0xFF wherever nothing is written, so an old file must not turn the calibration on.
+    /// </summary>
+    [TestClass]
+    public class GyroOnTheFlySdHeaderTest
+    {
+        static readonly int[] LogAndStream_0_6_13 = { ShimmerBluetooth.FW_IDENTIFIER_LOGANDSTREAM, 0, 6, 13 };
+        static readonly int[] LogAndStream_0_7_1 = { ShimmerBluetooth.FW_IDENTIFIER_LOGANDSTREAM, 0, 7, 1 };
+        static readonly int[] LogAndStream_1_01_003 = { ShimmerBluetooth.FW_IDENTIFIER_LOGANDSTREAM, 1, 1, 3 };
+        static readonly int[] SdLog_0_13_0 = { ShimmerBluetooth.FW_IDENTIFIER_SDLOG, 0, 13, 0 };
+        static readonly int[] SdLog_0_13_1 = { ShimmerBluetooth.FW_IDENTIFIER_SDLOG, 0, 13, 1 };
+
+        [TestMethod]
+        public void AnOldFilesUnwrittenByte217DoesNotTurnItOn()
+        {
+            Assert.IsFalse(Read(LogAndStream_0_6_13, 0xFF), "LogAndStream v0.6.13");
+            Assert.IsFalse(Read(SdLog_0_13_0, 0xFF), "SDLog v0.13.0");
+        }
+
+        [TestMethod]
+        public void Bit29TurnsItOnFromTheFirstFirmwareWithEightDerivedBytes()
+        {
+            Assert.IsTrue(Read(LogAndStream_0_7_1, 0x20), "LogAndStream v0.7.1");
+            Assert.IsTrue(Read(LogAndStream_1_01_003, 0x20), "LogAndStream v1.01.003");
+            Assert.IsTrue(Read(SdLog_0_13_1, 0x20), "SDLog v0.13.1");
+            Assert.IsFalse(Read(LogAndStream_1_01_003, 0x00), "bit 29 clear");
+        }
+
+        /// <summary>Writes a Shimmer3 file with no channels and reads back whether the calibration is on.</summary>
+        static bool Read(int[] firmware, byte derivedByte3)
+        {
+            byte[] h = new byte[256];
+            for (int i = 217; i <= 221; i++)
+            {
+                h[i] = 0xFF;
+            }
+            h[0] = 0x80; // 32768 / 128 = 256 Hz
+            h[2] = 1;
+            h[31] = (byte)ShimmerBluetooth.ShimmerVersion.SHIMMER3;
+            h[34] = (byte)(firmware[0] >> 8); h[35] = (byte)firmware[0];
+            h[36] = (byte)(firmware[1] >> 8); h[37] = (byte)firmware[1];
+            h[38] = (byte)firmware[2];
+            h[39] = (byte)firmware[3];
+            h[217] = derivedByte3;
+
+            // ShimmerSDLog takes the SD file number from the last three characters of the path
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "shimmer_gyro_otf_sd_header_" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(dir);
+            string path = System.IO.Path.Combine(dir, "000");
+            System.IO.File.WriteAllBytes(path, h);
+            try
+            {
+                return IsEnabled(path);
+            }
+            finally
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                try
+                {
+                    System.IO.Directory.Delete(dir, true);
+                }
+                catch (System.IO.IOException)
+                {
+                }
+            }
+        }
+
+        // In its own method so the ShimmerSDLog, and its open file, are unreachable once it returns
+        static bool IsEnabled(string path)
+        {
+            return new ShimmerSDLog(path).IsGyroOnTheFlyCalEnabled();
+        }
+    }
+
+    /// <summary>
     /// A ShimmerBluetooth with no connection behind it, streaming only the gyro, so that gyro
     /// packets can be put through BuildMsg directly.
     /// </summary>

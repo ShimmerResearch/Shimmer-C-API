@@ -261,6 +261,15 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         // Java driver runs on SD import as over Bluetooth, starting afresh for each file.
         GyroOnTheFlyCal.Reset();
         SetDerivedSensors(DerivedSensors);
+        // Bit 29 is in derived byte 3, header byte 217. Firmware before LogAndStream v0.7.1 and
+        // SDLog v0.13.1 has no derived bytes 3-7, so in its files that byte is not a setting
+        // (the header is 0xFF wherever nothing is written). The Java driver takes bytes 3-7 only
+        // from those versions on, and shimmer-host-core does the same, so Consensys leaves the
+        // calibration off for such a file.
+        if (!IsEightByteDerivedSensorsSupported())
+        {
+            EnableGyroOnTheFlyCalibration = false;
+        }
 
         ExpansionBoardId = byteArrayInfo[214];
         ExpansionBoardRev = byteArrayInfo[215];
@@ -658,6 +667,13 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         /// True if the firmware that wrote this file records the pressure sensor ID in the SD header: LogAndStream v1.01.018 on a Shimmer3R
         /// and v1.01.006 on a Shimmer3. The two version lines overlap, so the hardware version is checked as well.
         /// </summary>
+        private bool IsEightByteDerivedSensorsSupported()
+        {
+            // ShimmerVerObject.isSupportedEightByteDerivedSensors, for the firmware this reader takes
+            return compareVersions(FW_IDENTIFIER_LOGANDSTREAM, 0, 7, 1)
+                || compareVersions(FW_IDENTIFIER_SDLOG, 0, 13, 1);
+        }
+
         private bool isSdHeaderPressureSensorIdRecorded()
         {
             if (HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
