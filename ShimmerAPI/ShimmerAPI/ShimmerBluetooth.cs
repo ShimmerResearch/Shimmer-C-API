@@ -846,6 +846,17 @@ namespace ShimmerAPI
         public byte[] Exg1RegArray = new byte[10];
         public byte[] Exg2RegArray = new byte[10];
 
+        /// <summary>
+        /// The number of BMP390 trim coefficient bytes (NVM_PAR_T1 to NVM_PAR_P11) in the 0xA6 response and the SD header.
+        /// </summary>
+        public const int BMP390_CALIBRATION_COEFFICIENT_BYTES = 21;
+        /// <summary>
+        /// True once a BMP390 coefficient block that isn't blank has been decoded (DEV-1127). Until then the trim fields
+        /// below hold nothing real, so BMP390 pressure and temperature are output RAW only. A later blank block
+        /// leaves coefficients already decoded in place.
+        /// </summary>
+        public bool IsBmp390CalibrationValid { get; private set; }
+
         // Quantized Trim Variables
         public double Bmp3QuantizedCalibData_ParT1;
         public double Bmp3QuantizedCalibData_ParT2;
@@ -2169,8 +2180,37 @@ namespace ShimmerAPI
             Debug.WriteLine("dig_P7 = " + dig_P7);
             Debug.WriteLine("dig_P8 = " + dig_P8);
         }
+        /// <summary>
+        /// True when a BMP390 coefficient block is missing or blank: all 0x00, or all 0xFF as an SD header leaves it when
+        /// the firmware wrote no coefficients (DEV-1127). Only the 21 coefficient bytes count; the SD header's block is
+        /// read into a longer buffer.
+        /// </summary>
+        public static bool IsBlankBmp390CalibrationBlock(byte[] bufferbyte)
+        {
+            if (bufferbyte == null || bufferbyte.Length < BMP390_CALIBRATION_COEFFICIENT_BYTES)
+            {
+                return true;
+            }
+            bool allZero = true;
+            bool allFF = true;
+            for (int i = 0; i < BMP390_CALIBRATION_COEFFICIENT_BYTES; i++)
+            {
+                allZero &= bufferbyte[i] == 0x00;
+                allFF &= bufferbyte[i] == 0xFF;
+            }
+            return allZero || allFF;
+        }
+
         public void CalculateBMP390PressureCalibrationCoefficientsResponse(byte[] bufferbyte)
         {
+            // DEV-1127: a blank block holds no coefficients. Decoding it would give plausible-looking nonsense
+            // (par_P1 = (0 - 16384) / 2^20, say), so leave whatever is held, valid or not.
+            if (IsBlankBmp390CalibrationBlock(bufferbyte))
+            {
+                Debug.WriteLine("BMP390 calibration block is blank: no coefficients" + (IsBmp390CalibrationValid ? ", keeping the ones held" : ", pressure and temperature are output uncalibrated"));
+                return;
+            }
+            IsBmp390CalibrationValid = true;
             byte[] pressureResoResTest = bufferbyte;
             double tempVar = 0;
 
@@ -7912,8 +7952,14 @@ namespace ShimmerAPI
             caldata[1] = T;///10; // TODO divided by 10 in BMP180, needed here?
             return caldata;
         }
+        /// <returns>Pressure (Pa) and temperature (degrees C), or null when no BMP390 coefficients have been decoded
+        /// (<see cref="IsBmp390CalibrationValid"/>), in which case the caller outputs the channels RAW only (DEV-1127)</returns>
         protected double[] CalibratePressure390SensorData(double UP, double UT)
         {
+            if (!IsBmp390CalibrationValid)
+            {
+                return null;
+            }
             double uncompTemp = UT;
             double partialDataT1;
             double partialDataT2;
