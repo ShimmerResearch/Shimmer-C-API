@@ -263,6 +263,15 @@ namespace ShimmerAPI
         public bool FirstSystemTimestamp = true;
         public double FirstSystemTimeStampValue;
         public bool DefaultAccelParams = true;
+        /// <summary>
+        /// True when the low-noise accel calibration read from a Shimmer3, over Bluetooth or from an SD header,
+        /// is the pre-2025 KXTC9-2050 default record: offset 2253 and sensitivity 92, which reads about 17 % high
+        /// (DEV-1526; the rule was agreed on DEV-1521). The record stays in force, so output is unchanged; this
+        /// only says that the unit needs its low-noise accel recalibrated. See <see cref="IsStaleKxtc9DefaultCalibration"/>.
+        /// </summary>
+        public bool IsLnAccelCalibrationStaleDefault { get; private set; }
+        /// <summary>Whether this connection, or this SD file, has already raised <see cref="STALE_LN_ACCEL_DEFAULT_WARNING"/>.</summary>
+        private bool StaleLnAccelWarningRaised;
         public bool DefaultWRAccelParams = true;
         public bool DefaultHighGAccelParams = true;
         public bool DefaultGyroParams = true;
@@ -705,6 +714,95 @@ namespace ShimmerAPI
         public static readonly double[,] OFFSET_VECTOR_ACCEL_LOW_NOISE_SHIMMER3_KXTC9_2050 = new double[3, 1] { { 2253 }, { 2253 }, { 2253 } };                //Default Values for Accelerometer Calibration
         public static readonly double[,] SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KXTC9_2050 = new double[3, 3] { { 92, 0, 0 }, { 0, 92, 0 }, { 0, 0, 92 } };
 
+        /// <summary>
+        /// The offset LogAndStream before DEV-4 (log-and-stream-common 8dce5c2, Feb 2025) wrote into a new-IMU
+        /// Shimmer3's own low-noise accel calibration record, per axis: the KXTC9-2050's figure at 3.3 V. Every
+        /// Shimmer3 runs the part from the 3.0 V rail that is also the ADC's reference, where it reads 2047 at
+        /// zero g and 83 counts per m/s2, so a unit first set up then reads gravity about 17 % high (DEV-1521).
+        /// </summary>
+        public const int STALE_KXTC9_DEFAULT_OFFSET = 2253;
+        /// <summary>The sensitivity the same firmware wrote, per axis. See <see cref="STALE_KXTC9_DEFAULT_OFFSET"/>.</summary>
+        public const int STALE_KXTC9_DEFAULT_SENSITIVITY = 92;
+        /// <summary>What the API says, once per connection or SD file, when it finds that record (DEV-1526).</summary>
+        public const string STALE_LN_ACCEL_DEFAULT_WARNING =
+            "This sensor's low-noise accelerometer still has the pre-2025 default calibration " +
+            "(offset 2253, sensitivity 92), which reads about 17 % high on a Shimmer3. Raw data is " +
+            "unaffected. Recalibrate the low-noise accelerometer in Consensys to correct it.";
+        /// <summary>The Kionix low-noise accel's default alignment, which the stale record carries.</summary>
+        private static readonly double[,] KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT = new double[3, 3] { { 0, -1, 0 }, { -1, 0, 0 }, { 0, 0, -1 } };
+
+        /// <summary>
+        /// True when a Shimmer3 low-noise accel calibration is exactly the pre-2025 KXTC9-2050 default: offset
+        /// 2253 and sensitivity 92 on every axis, with the Kionix default alignment (DEV-1526).
+        /// <para>
+        /// Values alone decide it. The firmware wrote the record with a zero timestamp, but a host that wrote
+        /// its own old defaults back to a unit stored the same values with a real one, and either way they are
+        /// wrong for the hardware. A real calibration never lands on exactly these numbers. Apply it to a
+        /// Shimmer3's low-noise accel only: a Shimmer3R's LSM6DSV has nothing to do with it.
+        /// </para>
+        /// <para>
+        /// The rule is to warn, never to substitute: quietly applying 2047/83 instead would change a customer's
+        /// calibrated output after nothing more than an update.
+        /// </para>
+        /// </summary>
+        public static bool IsStaleKxtc9DefaultCalibration(double[,] alignmentMatrix, double[,] sensitivityMatrix, double[,] offsetVector)
+        {
+            if (alignmentMatrix == null || sensitivityMatrix == null || offsetVector == null
+                || alignmentMatrix.GetLength(0) != 3 || alignmentMatrix.GetLength(1) != 3
+                || sensitivityMatrix.GetLength(0) != 3 || sensitivityMatrix.GetLength(1) != 3
+                || offsetVector.GetLength(0) != 3 || offsetVector.GetLength(1) != 1)
+            {
+                return false;
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                if (offsetVector[i, 0] != STALE_KXTC9_DEFAULT_OFFSET || sensitivityMatrix[i, i] != STALE_KXTC9_DEFAULT_SENSITIVITY)
+                {
+                    return false;
+                }
+                for (int j = 0; j < 3; j++)
+                {
+                    if (alignmentMatrix[i, j] != KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT[i, j])
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Record whether the low-noise accel calibration now in force is the stale default record, and say so
+        /// once per connection or SD file when it is (DEV-1526).
+        /// </summary>
+        private void SetLnAccelCalibrationStaleDefault(bool stale)
+        {
+            IsLnAccelCalibrationStaleDefault = stale;
+            if (stale && !StaleLnAccelWarningRaised)
+            {
+                StaleLnAccelWarningRaised = true;
+                Debug.WriteLine(STALE_LN_ACCEL_DEFAULT_WARNING);
+                OnStaleLnAccelCalibrationDefault();
+            }
+        }
+
+        /// <summary>
+        /// Raised once per connection or SD file when the low-noise accel calibration is the stale default
+        /// record (DEV-1526). It goes to <see cref="UICallback"/> as a MSG_IDENTIFIER_NOTIFICATION_MESSAGE
+        /// carrying <see cref="STALE_LN_ACCEL_DEFAULT_WARNING"/>.
+        /// </summary>
+        protected virtual void OnStaleLnAccelCalibrationDefault()
+        {
+            OnNewEvent(new CustomEventArgs((int)ShimmerIdentifier.MSG_IDENTIFIER_NOTIFICATION_MESSAGE, STALE_LN_ACCEL_DEFAULT_WARNING));
+        }
+
+        /// <summary>A new connection starts with nothing known about the calibration, and may warn again.</summary>
+        private void ResetLnAccelCalibrationStaleDefault()
+        {
+            IsLnAccelCalibrationStaleDefault = false;
+            StaleLnAccelWarningRaised = false;
+        }
+
         [System.Obsolete] // As the shimmer 3 sensors are updated, this is made obsolete, and new variables used which indicate the sensor names e.g. LSM303DLHC
         public static readonly double[,] SENSITIVITY_MATRIX_WIDE_RANGE_ACCEL_2G_SHIMMER3 = new double[3, 3] { { 1631, 0, 0 }, { 0, 1631, 0 }, { 0, 0, 1631 } };
         [System.Obsolete]
@@ -1024,6 +1122,7 @@ namespace ShimmerAPI
                 try
                 {
                     StreamTimeOutCount = 0;
+                    ResetLnAccelCalibrationStaleDefault();
                     BluetoothCRCMode = BTCRCMode.OFF; //can only be enabled upon connection
                     OpenConnection();
 
@@ -2813,6 +2912,9 @@ namespace ShimmerAPI
                 OffsetVectorAccel = offsetVector;
                 SensitivityMatrixAccel = sensitivityMatrix;
                 DefaultAccelParams = false;
+                // DEV-1526: a Shimmer3 still holding the pre-2025 default record keeps it, and is warned about
+                SetLnAccelCalibrationStaleDefault(HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3
+                    && IsStaleKxtc9DefaultCalibration(alignmentMatrix, sensitivityMatrix, offsetVector));
             }
             else if (packetType == (byte)PacketTypeShimmer2.ACCEL_CALIBRATION_RESPONSE && sensitivityMatrix[0, 0] == -1 && (HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER2R || HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER2))
             {
@@ -2840,6 +2942,8 @@ namespace ShimmerAPI
             else if (packetType == (byte)PacketTypeShimmer3.LNACCEL_CALIBRATION_RESPONSE && sensitivityMatrix[0, 0] == -1 && HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3)
             {
                 DefaultAccelParams = true;
+                // A blank record: the API's own defaults apply, which are not the device's stale record (DEV-1526)
+                SetLnAccelCalibrationStaleDefault(false);
                 if (!isShimmer3withUpdatedSensors())
                 {
                     SensitivityMatrixAccel = SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KCRB5_2042;
@@ -2857,6 +2961,7 @@ namespace ShimmerAPI
                 && HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R)
             {
                 DefaultAccelParams = true;
+                SetLnAccelCalibrationStaleDefault(false);
 
                 if (LNAccelRange == 0)
                 {
