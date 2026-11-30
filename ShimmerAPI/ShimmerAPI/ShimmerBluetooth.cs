@@ -6832,20 +6832,28 @@ namespace ShimmerAPI
 
         /// <summary>
         /// Rate is set to Hz. Note that when using shimmer ecg/emg, setting the sampling rate also update the configuration bytes on the exg chip. Because of this you should always try to use writesamplingrate after a command such as WriteEXGConfigurations. Unless you are certain you are setting the correct data rate via WriteEXGConfigurations.
+        /// <para>
+        /// A Shimmer3 or Shimmer3R samples at 32768 Hz over a whole divider, so the rate set is the
+        /// one the Java driver sets for <paramref name="rate"/> (<see cref="ShimmerSamplingRate.ToDivider"/>):
+        /// 100 Hz runs at 100.21 Hz (divider 327), 1000 Hz at 1024 Hz. <see cref="GetSamplingRate"/>
+        /// then gives that rate, not the one asked for (DEV-1639).
+        /// </para>
         /// </summary>
-        /// <param name="rate"></param>
+        /// <param name="rate">The rate in Hz.</param>
+        /// <exception cref="ArgumentOutOfRangeException">On a Shimmer3 or Shimmer3R, the rate is not a positive number of Hz.</exception>
         public void WriteSamplingRate(double rate)
         {
-            SamplingRate = rate;
             if (!(HardwareVersion == (int)ShimmerVersion.SHIMMER3) && !(HardwareVersion == (int)ShimmerVersion.SHIMMER3R))
             {
+                SamplingRate = rate;
                 rate = 1024 / rate; //the equivalent hex setting
 
                 WriteBytes(new byte[2] { (byte)PacketTypeShimmer2.SET_SAMPLING_RATE_COMMAND, (byte)Math.Round(rate) }, 0, 2);
             }
             else
             {
-                int samplingByteValue = (int)(32768 / rate);
+                int samplingByteValue = ShimmerSamplingRate.ToDivider(rate);
+                SamplingRate = ShimmerSamplingRate.ToRate(samplingByteValue);
                 WriteBytes(new byte[3] { (byte)PacketTypeShimmer2.SET_SAMPLING_RATE_COMMAND, (byte)(samplingByteValue & 0xFF), (byte)((samplingByteValue >> 8) & 0xFF) }, 0, 3);
             }
             System.Threading.Thread.Sleep(200);
