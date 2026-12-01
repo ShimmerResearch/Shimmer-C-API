@@ -23,6 +23,8 @@ namespace ShimmerBLEGrpc
         ConcurrentDictionary<string, BluetoothDevice> BluetoohDeviceMap = new ConcurrentDictionary<string, BluetoothDevice>();
         ConcurrentDictionary<string, GattService> ServiceMap = new ConcurrentDictionary<string, GattService>();
         ConcurrentDictionary<string, GattCharacteristic> UartTXMap = new ConcurrentDictionary<string, GattCharacteristic>();
+        /// <summary>The most bytes one write carries to each device's module: <see cref="Shimmer3RMaxWrite"/> for a Shimmer3R.</summary>
+        ConcurrentDictionary<string, int> MaxWriteMap = new ConcurrentDictionary<string, int>();
         ConcurrentDictionary<string, GattCharacteristic> UartRXMap = new ConcurrentDictionary<string, GattCharacteristic>();
         ConcurrentDictionary<string, ConcurrentQueue<byte[]>> QueueMap = new ConcurrentDictionary<string, ConcurrentQueue<byte[]>>();
         ConcurrentDictionary<string, bool> StreamThreadMap = new ConcurrentDictionary<string, bool>();
@@ -43,12 +45,36 @@ namespace ShimmerBLEGrpc
             });
         }
 
+        /// <summary>
+        /// The most bytes written to a Shimmer3R's IF820 at once (DEV-1645). Its module firmware
+        /// v1.4.16.16, on every Shimmer3R shipped, never answers a single BLE write of 64 bytes or more:
+        /// a 132-byte SET_INFOMEM sent whole goes unanswered, and that connection answers nothing more.
+        /// A Shimmer3R's writes are cut to it; a Shimmer3's and a Verisense's go whole, as before.
+        /// </summary>
+        public const int Shimmer3RMaxWrite = 20;
+
         public override async Task<Reply> WriteBytesShimmer(WriteBytes bytes, ServerCallContext context)
         {
             Console.WriteLine("Write Bytes");
             if (UartTXMap.ContainsKey(bytes.Address.ToUpper()))
             {
-                await UartTXMap[bytes.Address.ToUpper()].WriteValueWithoutResponseAsync(bytes.ByteToWrite.ToByteArray());
+                // In pieces the module takes, in order: the firmware reads them as one stream.
+                var tx = UartTXMap[bytes.Address.ToUpper()];
+                var data = bytes.ByteToWrite.ToByteArray();
+                var most = MaxWriteMap.TryGetValue(bytes.Address.ToUpper(), out var m) ? m : int.MaxValue;
+                if (data.Length <= most)
+                {
+                    await tx.WriteValueWithoutResponseAsync(data);
+                }
+                else
+                {
+                    for (var at = 0; at < data.Length; at += most)
+                    {
+                        var piece = new byte[Math.Min(most, data.Length - at)];
+                        Array.Copy(data, at, piece, 0, piece.Length);
+                        await tx.WriteValueWithoutResponseAsync(piece);
+                    }
+                }
             }
 
             return new Reply
@@ -151,6 +177,7 @@ namespace ShimmerBLEGrpc
             }
             ServiceMap.TryAdd(macAddress, ServiceTXRX);
             UartTXMap.TryAdd(macAddress, UartTX);
+            MaxWriteMap[macAddress] = bluetoothDevice.Name.Contains(Shimmer3R) ? Shimmer3RMaxWrite : int.MaxValue;
             UartRXMap.TryAdd(macAddress, UartRX);
             if (QueueMap.ContainsKey(macAddress))
             {

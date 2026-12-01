@@ -6,6 +6,9 @@ using System.Threading;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using ShimmerAPI.Utilities;
+using ShimmerAPI.Radios;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace ShimmerAPI
 {
@@ -23,6 +26,14 @@ namespace ShimmerAPI
         /// Windows' default. Kept as an IDisposable, so a Windows without the request never loads its type.
         /// </summary>
         IDisposable connectionParametersRequest;
+        /// <summary>
+        /// The most bytes one write carries to this link's module: <see cref="BleWritePieces.Shimmer3RMaxWrite"/>
+        /// on a Shimmer3R (DEV-1645), no limit of its own on a Shimmer3. Set when the service is found.
+        /// </summary>
+        int maxWrite = int.MaxValue;
+        /// <summary>The writes, one after another, so the pieces of two never interleave.</summary>
+        Task writing = Task.CompletedTask;
+        readonly object writeGate = new object();
         private static bool Debug = false;
         /// <summary>
         ///
@@ -177,6 +188,7 @@ namespace ShimmerAPI
             }
             ServiceTXRX = service;
             HardwareVersion = shimmer3R ? (int)ShimmerVersion.SHIMMER3R : (int)ShimmerVersion.SHIMMER3;
+            maxWrite = shimmer3R ? BleWritePieces.Shimmer3RMaxWrite : int.MaxValue;
             return true;
         }
 
@@ -274,6 +286,10 @@ namespace ShimmerAPI
         /// Writes without waiting for the write to finish. This is async void, so an exception from the
         /// write would reach no caller and end the process instead: a write to a link that has gone, such
         /// as ReadData's status poll in the moment Disconnect tears the link down, is logged and dropped.
+        /// To a Shimmer3R a write goes in pieces of at most <see cref="BleWritePieces.Shimmer3RMaxWrite"/>
+        /// bytes: its IF820 on module firmware v1.4.16.16 never answers a write of 64 bytes or more
+        /// (DEV-1645). Writes are queued, each starting once the one before it has finished, so the
+        /// pieces of two never interleave.
         /// </summary>
         protected override async void WriteBytes(byte[] b, int index, int length)
         {
@@ -281,12 +297,36 @@ namespace ShimmerAPI
             {
                 try
                 {
-                    await UartTX.WriteValueWithoutResponseAsync(b);
+                    var tx = UartTX;
+                    var pieces = BleWritePieces.Split(b, maxWrite);
+                    Task mine;
+                    lock (writeGate)
+                    {
+                        mine = writing = WriteInOrderAsync(writing, tx, pieces);
+                    }
+                    await mine;
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine("Radio Plugin 32Feet write failed: " + ex.Message);
                 }
+            }
+        }
+
+        /// <summary>Waits for the write before, failed or not, then writes each piece in turn.</summary>
+        static async Task WriteInOrderAsync(Task before, GattCharacteristic tx, IList<byte[]> pieces)
+        {
+            try
+            {
+                await before;
+            }
+            catch
+            {
+                // Its own WriteBytes has logged it.
+            }
+            foreach (var piece in pieces)
+            {
+                await tx.WriteValueWithoutResponseAsync(piece);
             }
         }
     }

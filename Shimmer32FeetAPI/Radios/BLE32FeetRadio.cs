@@ -33,6 +33,9 @@ namespace Shimmer32FeetAPI.Radios
         private GattCharacteristic UartTX { get; set; }
         private GattCharacteristic UartRX { get; set; }
         String MacAddress;
+        /// <summary>The writes, one after another, so the pieces of two never interleave.</summary>
+        Task writing = Task.CompletedTask;
+        readonly object writeGate = new object();
         protected void OpenConnection()
         {
             try
@@ -182,17 +185,45 @@ namespace Shimmer32FeetAPI.Radios
             return true;
         }
 
+        /// <summary>
+        /// Starts the write and returns. To a Shimmer3R it goes in pieces of at most
+        /// <see cref="BleWritePieces.Shimmer3RMaxWrite"/> bytes: its IF820 on module firmware v1.4.16.16
+        /// never answers a write of 64 bytes or more (DEV-1645). Writes are queued, so the pieces of two
+        /// never interleave.
+        /// </summary>
         public override bool WriteBytes(byte[] bytes)
         {
             try
             {
-                UartTX.WriteValueWithoutResponseAsync(bytes);
+                var tx = UartTX;
+                var pieces = BleWritePieces.Split(bytes, deviceType == DeviceType.Shimmer3R ? BleWritePieces.Shimmer3RMaxWrite : int.MaxValue);
+                lock (writeGate)
+                {
+                    writing = WriteInOrderAsync(writing, tx, pieces);
+                }
             } catch (Exception ex)
             {
                 Debug.WriteLine(ex);
                 return false;
             }
             return true;
+        }
+
+        /// <summary>Waits for the write before, failed or not, then writes each piece in turn.</summary>
+        static async Task WriteInOrderAsync(Task before, GattCharacteristic tx, IList<byte[]> pieces)
+        {
+            try
+            {
+                await before;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+            }
+            foreach (var piece in pieces)
+            {
+                await tx.WriteValueWithoutResponseAsync(piece);
+            }
         }
 
         private void Device_GattServerDisconnected(object sender, EventArgs e)
