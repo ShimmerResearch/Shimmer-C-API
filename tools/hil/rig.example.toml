@@ -2,7 +2,7 @@
 # public repo, and point -Rig or $HIL_RIG at it.
 #
 # The same format as the firmware HIL's rig.toml (log-and-stream-common Test/hil) and the
-# shimmer-logandstream HIL's, so one bench file can serve every suite: name units by what survives
+# shimmer-host-core HIL's, so one bench file can serve every suite: name units by what survives
 # a reboot (the Bluetooth MAC), never by COM number. Keys this suite does not use are ignored.
 
 bench = "my-bench"            # appears in the report; one name per physical bench
