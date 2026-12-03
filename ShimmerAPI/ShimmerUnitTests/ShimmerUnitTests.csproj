@@ -74,6 +74,7 @@
     <Compile Include="ShimmerTest.cs" />
     <Compile Include="TimestampUnwrapTest.cs" />
     <Compile Include="ShimmerSDLogParseTest.cs" />
+    <Compile Include="ShimmerSamplingRateTest.cs" />
     <Compile Include="TimestampUnwrapVectorsTest.cs" />
     <Compile Include="ShimmerReadDataPacketTest.cs" />
     <Compile Include="ShimmerStreamReadTest.cs" />
