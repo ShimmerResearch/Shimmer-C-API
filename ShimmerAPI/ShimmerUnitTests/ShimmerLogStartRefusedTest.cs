@@ -6,9 +6,11 @@ using ShimmerAPI;
 namespace ShimmerBluetoothTests
 {
     /// <summary>
-    /// DEV-1431: LogAndStream that cannot start a log (docked, on USB power, no SD card or an SD file
-    /// error, logging turned off in its configuration) NACKs START_SDBT_COMMAND and starts nothing, not
-    /// even the stream (log-and-stream-common#228). Earlier firmware ACKed it and did nothing. The API
+    /// DEV-1431: LogAndStream built with the refusal NACK on, when it cannot start a log (docked, on
+    /// USB power, no SD card or an SD file error, logging turned off in its configuration),
+    /// NACKs START_SDBT_COMMAND and starts nothing, not even the stream (log-and-stream-common#228).
+    /// Firmware without the NACK ACKs the start and does nothing. That includes the released Shimmer3
+    /// v1.01.014 and Shimmer3R v1.01.030, which build it out (log-and-stream-common#294). The API
     /// already read the NACK, and a refused start left it connected, but StartStreamingandLog had set
     /// isLogging when it sent the command, and nothing cleared it: the device was taken to be logging.
     /// <para>

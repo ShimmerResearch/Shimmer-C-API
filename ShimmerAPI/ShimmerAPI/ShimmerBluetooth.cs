@@ -1366,11 +1366,13 @@ namespace ShimmerAPI
         }
 
         /// <summary>
-        /// The Shimmer refused START_SDBT_COMMAND with a NACK (DEV-1431). LogAndStream refuses it when no
-        /// log is running and none can start: docked, on USB power, no SD card, an SD file error, or
-        /// logging turned off in its configuration (log-and-stream-common#228). It then starts nothing,
-        /// not even the stream, so the API is not left streaming. Before that firmware it ACKed the
-        /// start and did nothing, and the API took the device to be logging.
+        /// The Shimmer refused START_SDBT_COMMAND with a NACK (DEV-1431). LogAndStream built with that
+        /// NACK on refuses it when no log is running and none can start: docked, on USB power, no SD
+        /// card, an SD file error, or logging turned off in its configuration
+        /// (log-and-stream-common#228). It then starts nothing, not even the stream, so the API is not
+        /// left streaming. Firmware without the NACK ACKs the start and does nothing, and the API takes
+        /// the device to be logging. That includes the released Shimmer3 v1.01.014 and Shimmer3R
+        /// v1.01.030, which build the NACK out (log-and-stream-common#294).
         /// </summary>
         /// <remarks>
         /// Called by ProcessNackFromCommand, before its notification. A subclass that keeps its own
