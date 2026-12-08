@@ -213,8 +213,22 @@ namespace ShimmerApiHil
                 device.UICallback -= link.HandleEvent;
                 throw;
             }
-            c.Say(string.Format("connected: {0}, hardware {1}, CRC {2}", device.GetFirmwareVersionFullName(), device.GetShimmerVersion(), device.GetCRCMode()));
+            c.Say(string.Format("connected: {0}, hardware {1}, CRC {2}, log-start NACK {3}", device.GetFirmwareVersionFullName(), device.GetShimmerVersion(), device.GetCRCMode(), LogStartNackState(device)));
             return link;
+        }
+
+        /// <summary>
+        /// What came of the API's opt-in to the refused-log-start NACK while connecting (DEV-1701): on,
+        /// refused by firmware that has SET_FEATURE but not feature 4, or not sent to firmware without
+        /// SET_FEATURE. Only with it on does a log start the unit cannot carry out come back as a NACK.
+        /// </summary>
+        public static string LogStartNackState(ShimmerBluetooth device)
+        {
+            if (device.IsLogStartNackEnabled())
+            {
+                return "on";
+            }
+            return device.IsSetFeatureSupported() ? "off (the firmware refused the opt-in)" : "off (not sent: no SET_FEATURE)";
         }
 
         /// <summary>The unit's firmware, for the report.</summary>
