@@ -460,6 +460,8 @@ namespace ShimmerAPI
 
         protected override void InitializeShimmer3SDBT()
         {
+            // The API handles a refused log start (DEV-1701)
+            WriteLogStartNackOptIn();
             if (SetupDevice == true)
             {
                 WriteAccelRange(AccelRange);
