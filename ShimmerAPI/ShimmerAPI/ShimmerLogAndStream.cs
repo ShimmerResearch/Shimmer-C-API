@@ -589,6 +589,11 @@ namespace ShimmerAPI
             if (SetupDevice == true)
             {
                 WriteCRCModeToSetup();
+            }
+            // Whether or not the device is set up: the API handles a refused log start (DEV-1701)
+            WriteLogStartNackOptIn();
+            if (SetupDevice == true)
+            {
                 WriteAccelRange(AccelRange);
                 WriteGSRRange(GSRRange);
                 WriteGyroRange(GyroRange);

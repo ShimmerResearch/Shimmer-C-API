@@ -90,6 +90,13 @@ namespace ShimmerAPI
         public const int FW_IDENTIFIER_SDLOG = 2;
         public const int FW_IDENTIFIER_LOGANDSTREAM = 3;
         public const int FW_IDENTIFIER_SHIMMERECGMD = 16;
+        /// <summary>SET_FEATURE, [0xB7][feature][value]: a runtime feature toggle for this connection.</summary>
+        public const byte SET_FEATURE_COMMAND = 0xB7;
+        /// <summary>
+        /// SET_FEATURE feature 4: with a non-zero value, a START_SDBT_COMMAND or START_LOGGING_COMMAND
+        /// that cannot start a log is NACKed and starts nothing (DEV-1701).
+        /// </summary>
+        public const byte FEATURE_LOG_START_NACK = 4;
 
         public const int GSR_RANGE_8K_63K = 0;
         public const int GSR_RANGE_63K_220K = 1;
@@ -116,6 +123,19 @@ namespace ShimmerAPI
         /// before it switches, so the link keeps the old mode and WriteCRCMode must not apply the new one.
         /// </summary>
         protected volatile bool mCRCModeRefused = false;
+        /// <summary>
+        /// Set while WriteLogStartNackOptIn waits for the reply to SET_FEATURE. An ACK sets
+        /// mSetFeatureAcked and clears it; a NACK, from firmware that has SET_FEATURE but not the
+        /// feature, clears it and is not raised as a refusal.
+        /// </summary>
+        protected volatile bool mWaitingForSetFeatureACK = false;
+        protected volatile bool mSetFeatureAcked = false;
+        /// <summary>
+        /// Whether the firmware ACKed SET_FEATURE FEATURE_LOG_START_NACK on this connection, so that it
+        /// NACKs a log start it cannot carry out (DEV-1701). Cleared on every connect and disconnect, as
+        /// the firmware clears the feature.
+        /// </summary>
+        protected volatile bool mLogStartNackEnabled = false;
         private int StreamTimeOutCount = 0;
         protected bool StreamingACKReceived = false;
         protected String DeviceName;
@@ -1030,6 +1050,7 @@ namespace ShimmerAPI
                 {
                     StreamTimeOutCount = 0;
                     BluetoothCRCMode = BTCRCMode.OFF; //can only be enabled upon connection
+                    mLogStartNackEnabled = false; //the firmware clears it on every connect
                     OpenConnection();
 
                     StopReading = false;
@@ -1320,6 +1341,15 @@ namespace ShimmerAPI
         {
             System.Console.WriteLine("NACK Received - the Shimmer refused the command");
 
+            /* A refused SET_FEATURE: firmware that has the command but not the feature, or that builds
+             * the log-start NACK out, NACKs it and changes nothing. That only means the feature is not
+             * supported, so it is not raised as a refusal (DEV-1701). */
+            if (mWaitingForSetFeatureACK)
+            {
+                mWaitingForSetFeatureACK = false;
+                return;
+            }
+
             /* A refused SET_CRC_COMMAND: the firmware NACKs before it switches, so the NACK came in
              * the old mode and the link keeps it. Stop WriteCRCMode applying the new one. */
             if (mWaitingForCRCModeACK)
@@ -1363,6 +1393,79 @@ namespace ShimmerAPI
         {
             mWaitingForStartSDBTACK = true;
             WriteBytes(new byte[1] { (byte)PacketTypeShimmer3SDBT.START_SDBT_COMMAND }, 0, 1);
+        }
+
+        /// <summary>
+        /// How long WriteLogStartNackOptIn waits for the reply to SET_FEATURE.
+        /// </summary>
+        protected int SetFeatureReplyTimeoutmS = 500;
+
+        /// <summary>
+        /// Whether the firmware has SET_FEATURE (0xB7): LogAndStream on a Shimmer3R from 1.0.52, and on a
+        /// Shimmer3 from 1.0.17. Earlier firmware does not NACK the command. It drops the 0xB7 and runs
+        /// each byte after it as a command of its own, so SET_FEATURE is sent only where this is true
+        /// (log-and-stream-common docs/SHIMMER3_BT_COMMUNICATION_PROTOCOL.md, SET_FEATURE).
+        /// </summary>
+        public bool IsSetFeatureSupported()
+        {
+            if (FirmwareIdentifier != FW_IDENTIFIER_LOGANDSTREAM)
+            {
+                return false;
+            }
+            if (HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
+            {
+                return compareVersions(1, 0, 52);
+            }
+            if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+            {
+                return compareVersions(1, 0, 17);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Whether the firmware agreed, on this connection, to NACK a log start it cannot carry out
+        /// (SET_FEATURE FEATURE_LOG_START_NACK, DEV-1701). False on firmware without the feature: there a
+        /// START_SDBT_COMMAND that cannot start a log is ACKed and streams alone.
+        /// </summary>
+        public bool IsLogStartNackEnabled()
+        {
+            return mLogStartNackEnabled;
+        }
+
+        /// <summary>
+        /// Opts in to the refused-log-start NACK while connecting: sends SET_FEATURE
+        /// [0xB7][FEATURE_LOG_START_NACK][1] on firmware with SET_FEATURE (IsSetFeatureSupported) and
+        /// waits for its reply (DEV-1701). The firmware then NACKs a START_SDBT_COMMAND that cannot start
+        /// a log, and ProcessLogStartRefused undoes the start (DEV-1431). Firmware that has SET_FEATURE
+        /// but not this feature, or builds the NACK out (LOG_START_REFUSAL_NACK 0), NACKs it: the feature
+        /// is not supported, nothing is raised, and the connection carries on. The opt-in lasts for the
+        /// connection, so it is sent on every connect.
+        /// </summary>
+        protected void WriteLogStartNackOptIn()
+        {
+            mLogStartNackEnabled = false;
+            if (!IsSetFeatureSupported())
+            {
+                return;
+            }
+            mSetFeatureAcked = false;
+            mWaitingForSetFeatureACK = true;
+            try
+            {
+                WriteBytes(new byte[3] { SET_FEATURE_COMMAND, FEATURE_LOG_START_NACK, 1 }, 0, 3);
+                DateTime deadline = DateTime.UtcNow.AddMilliseconds(SetFeatureReplyTimeoutmS);
+                while (mWaitingForSetFeatureACK && DateTime.UtcNow < deadline)
+                {
+                    System.Threading.Thread.Sleep(10);
+                }
+            }
+            finally
+            {
+                // Left set, it would take the next reply's ACK or NACK for this one
+                mWaitingForSetFeatureACK = false;
+            }
+            mLogStartNackEnabled = mSetFeatureAcked;
         }
 
         /// <summary>
@@ -1760,6 +1863,12 @@ namespace ShimmerAPI
                                 System.Console.WriteLine("ACK Received");
                                 // A log start that was waiting is accepted
                                 mWaitingForStartSDBTACK = false;
+                                // So is a SET_FEATURE, sent only while connected (WriteLogStartNackOptIn)
+                                if (mWaitingForSetFeatureACK)
+                                {
+                                    mSetFeatureAcked = true;
+                                    mWaitingForSetFeatureACK = false;
+                                }
                                 if (mWaitingForCRCModeACK)
                                 {
                                     // The ACK to SET_CRC_COMMAND carries the new mode's CRC, so switch
@@ -2331,6 +2440,7 @@ namespace ShimmerAPI
 
         public void Disconnect()
         {
+            mLogStartNackEnabled = false; //the firmware clears it on every disconnect
             try
             {
                 if (ReadThread != null)

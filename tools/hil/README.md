@@ -40,6 +40,9 @@ It follows the other Shimmer HILs rather than inventing its own conventions:
   into a Shimmer3R, the firmware ACKs a start of SD logging and then ignores it (LogAndStream v1.01.002
   on Shimmer3, v1.01.004 on Shimmer3R). The API shows a Shimmer3R on USB logging all the same, so the
   item fails at once, saying the unit is docked or on USB, rather than pass without logging anything.
+  Each connect's log line ends with `log-start NACK on` or `off`. On, the API opted in (DEV-1701)
+  and the unit NACKs a log start it cannot carry out. Off says why: the firmware refused the opt-in,
+  or it has no `SET_FEATURE` and nothing was sent.
 - **Only one host at a time.** A Shimmer takes one link at a time. Close Consensys, the phone running the
   Android HIL, and any other suite before a run.
 
