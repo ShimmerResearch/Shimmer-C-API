@@ -6134,14 +6134,27 @@ namespace ShimmerAPI
         /// </summary>
         protected void SetGyroOnTheFlyWindowSize()
         {
-            GyroOnTheFlyCal.SetWindowSize(GyroOnTheFlyWindowSizeOverride > 0
+            int windowSize = GyroOnTheFlyWindowSizeOverride > 0
                 ? GyroOnTheFlyWindowSizeOverride
-                : GyroOnTheFlyCalibration.WindowSizeFromSamplingRate(SamplingRate));
+                : GyroOnTheFlyCalibration.WindowSizeFromSamplingRate(SamplingRate);
+            if (windowSize != GyroOnTheFlyCal.WindowSize)
+            {
+                GyroOnTheFlyCal.SetWindowSize(windowSize);
+            }
         }
 
         /// <summary>
         /// GyroOnTheFlyCalModule: feeds one sample to the estimator and, when it has a new
         /// offset, puts it in force from the next sample on.
+        /// <para>
+        /// The window is sized from the sampling rate in force first. The Java driver resizes it
+        /// whenever the rate changes (ShimmerDevice.setSamplingRateShimmer, through
+        /// setSamplingRateAlgorithms), so a rate written after connecting applies to a
+        /// StartStreamingandLog as much as to a StartStreaming. This API sets SamplingRate in many
+        /// places (WriteSamplingRate, the inquiry and sampling-rate replies, an SD header), so the
+        /// window follows it here, before the first sample at a new rate, rather than in each of
+        /// those places.
+        /// </para>
         /// </summary>
         protected void UpdateGyroOnTheFlyCalibration(double[] calibrated, double[] raw)
         {
@@ -6149,6 +6162,7 @@ namespace ShimmerAPI
             {
                 return;
             }
+            SetGyroOnTheFlyWindowSize();
             double[] offset = GyroOnTheFlyCal.Update(calibrated, raw);
             if (offset != null)
             {

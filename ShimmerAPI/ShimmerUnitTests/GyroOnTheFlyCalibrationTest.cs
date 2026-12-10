@@ -244,6 +244,72 @@ namespace ShimmerBluetoothTests
             decoder.SetGyroOnTheFlyCalibration(true, 100, 1.2);
             Assert.AreEqual(100, decoder.OnTheFlyWindowSize);
         }
+
+        /// <summary>
+        /// The Java driver resizes the window whenever the sampling rate changes
+        /// (ShimmerDevice.setSamplingRateShimmer, through setSamplingRateAlgorithms), so the
+        /// first sample at a new rate already goes into a window of round(new rate).
+        /// </summary>
+        [TestMethod]
+        public void ARateReadFromTheDeviceSizesTheWindow()
+        {
+            GyroDecoder decoder = new GyroDecoder((int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R, 51.2);
+            decoder.ApplyDerivedSensors(1L << 29);
+            Assert.AreEqual(51, decoder.OnTheFlyWindowSize);
+
+            // As a SAMPLING_RATE_RESPONSE or an inquiry reply sets it: divider 64
+            decoder.SetSamplingRateAsRead(512);
+            decoder.Decode(0, 0, 0);
+            Assert.AreEqual(512, decoder.OnTheFlyWindowSize);
+        }
+
+        /// <summary>
+        /// StartStreamingandLog sizes nothing itself, unlike StartStreaming, so a rate written after
+        /// connecting has to reach the window by the first sample of a log-and-stream start too.
+        /// Before, the window stayed at the connect-time rate's size there (51 at 512 Hz).
+        /// </summary>
+        [TestMethod]
+        public void ARateWrittenBeforeStartStreamingandLogSizesTheWindow()
+        {
+            var device = new GyroLogAndStreamDevice();
+            device.ApplyDerivedSensors(1L << 29);
+            Assert.AreEqual(51, device.OnTheFlyWindowSize);
+
+            device.WriteSamplingRate(512);
+            device.StartStreamingandLog();
+            device.Decode(0, 0, 0);
+            Assert.AreEqual(512, device.OnTheFlyWindowSize);
+        }
+
+        /// <summary>
+        /// A connected ShimmerLogAndStream (Shimmer3R, LogAndStream 1.1.30) streaming only the gyro, at
+        /// the constructor's 51.2 Hz, whose packets go straight through BuildMsg.
+        /// </summary>
+        sealed class GyroLogAndStreamDevice : CrcFirmwareDevice
+        {
+            public GyroLogAndStreamDevice() : base((int)ShimmerVersion.SHIMMER3R, 1, 1, 30)
+            {
+                InterpretDataPacketFormat(3, new byte[] { 0x0A, 0x0B, 0x0C });
+            }
+
+            public int OnTheFlyWindowSize
+            {
+                get { return GyroOnTheFlyCal.WindowSize; }
+            }
+
+            public void ApplyDerivedSensors(long derivedSensors)
+            {
+                SetDerivedSensors(derivedSensors);
+            }
+
+            public void Decode(int x, int y, int z)
+            {
+                List<byte> packet = GyroDecoder.Packet(HardwareVersion, x, y, z);
+                // LogAndStream's timestamp is three bytes (u24), GyroDecoder's two
+                packet.Insert(0, 0);
+                BuildMsg(packet);
+            }
+        }
     }
 
     /// <summary>
@@ -347,18 +413,42 @@ namespace ShimmerBluetoothTests
             SetDerivedSensors(derivedSensors);
         }
 
+        /// <summary>The sampling rate as a reply from the device sets it, with nothing written.</summary>
+        public void SetSamplingRateAsRead(double samplingRate)
+        {
+            SamplingRate = samplingRate;
+        }
+
         /// <summary>
         /// Decode one packet: a 16-bit timestamp, then gyro X, Y and Z, big-endian on a Shimmer3
         /// and little-endian on a Shimmer3R.
         /// </summary>
         public double[] Decode(int x, int y, int z)
         {
+            ObjectCluster ojc = BuildMsg(Packet(HardwareVersion, x, y, z));
+            string units = DefaultGyroParams
+                ? ShimmerConfiguration.SignalUnits.DegreePerSecond_DefaultCal
+                : ShimmerConfiguration.SignalUnits.DegreePerSecond;
+            return new double[]
+            {
+                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_X, ShimmerConfiguration.SignalFormats.CAL, units).Data,
+                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_Y, ShimmerConfiguration.SignalFormats.CAL, units).Data,
+                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_Z, ShimmerConfiguration.SignalFormats.CAL, units).Data,
+            };
+        }
+
+        /// <summary>
+        /// A gyro-only packet as InterpretDataPacketFormat(3, {0x0A, 0x0B, 0x0C}) lays it out: a
+        /// 16-bit timestamp, then X, Y and Z, big-endian on a Shimmer3 and little-endian on a Shimmer3R.
+        /// </summary>
+        public static List<byte> Packet(int hardwareVersion, int x, int y, int z)
+        {
             List<byte> packet = new List<byte> { 0, 0 };
             foreach (int v in new int[] { x, y, z })
             {
                 byte lo = (byte)(v & 0xFF);
                 byte hi = (byte)((v >> 8) & 0xFF);
-                if (HardwareVersion == (int)ShimmerVersion.SHIMMER3)
+                if (hardwareVersion == (int)ShimmerVersion.SHIMMER3)
                 {
                     packet.Add(hi);
                     packet.Add(lo);
@@ -369,16 +459,7 @@ namespace ShimmerBluetoothTests
                     packet.Add(hi);
                 }
             }
-            ObjectCluster ojc = BuildMsg(packet);
-            string units = DefaultGyroParams
-                ? ShimmerConfiguration.SignalUnits.DegreePerSecond_DefaultCal
-                : ShimmerConfiguration.SignalUnits.DegreePerSecond;
-            return new double[]
-            {
-                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_X, ShimmerConfiguration.SignalFormats.CAL, units).Data,
-                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_Y, ShimmerConfiguration.SignalFormats.CAL, units).Data,
-                ojc.GetData(Shimmer3Configuration.SignalNames.GYROSCOPE_Z, ShimmerConfiguration.SignalFormats.CAL, units).Data,
-            };
+            return packet;
         }
 
         public override string GetShimmerAddress()
