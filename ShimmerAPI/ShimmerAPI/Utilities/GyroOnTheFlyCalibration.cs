@@ -32,11 +32,25 @@ namespace ShimmerAPI.Utilities
         private readonly List<double>[] mCal = { new List<double>(), new List<double>(), new List<double>() };
         private readonly List<double>[] mRaw = { new List<double>(), new List<double>(), new List<double>() };
 
+        /// <summary>
+        /// Guards the window. Update runs on the API's read thread, inside BuildMsg, while
+        /// SetWindowSize, Reset and Threshold can be called from the application's thread, for
+        /// one through ShimmerBluetooth.SetGyroOnTheFlyCalibration while streaming. Unguarded,
+        /// a resize part-way through an update threw (collection modified, index out of range)
+        /// and could leave the axes' windows different lengths.
+        /// </summary>
+        private readonly object mLock = new object();
+        private double mThreshold = DEFAULT_THRESHOLD;
+
         /// <summary>Samples in the window; 0 until a window is set, and then nothing is estimated.</summary>
         public int WindowSize { get; private set; }
 
         /// <summary>The per-axis standard deviation, in deg/s, under which the window counts as still.</summary>
-        public double Threshold { get; set; } = DEFAULT_THRESHOLD;
+        public double Threshold
+        {
+            get { lock (mLock) { return mThreshold; } }
+            set { lock (mLock) { mThreshold = value; } }
+        }
 
         /// <summary>Whether a derived-sensors bitmap has bit 29 set.</summary>
         public static bool IsEnabledInDerivedSensors(long derivedSensors)
@@ -64,21 +78,27 @@ namespace ShimmerAPI.Utilities
         /// </summary>
         public void SetWindowSize(int windowSize)
         {
-            WindowSize = Math.Max(0, windowSize);
-            for (int axis = 0; axis < 3; axis++)
+            lock (mLock)
             {
-                Trim(mCal[axis]);
-                Trim(mRaw[axis]);
+                WindowSize = Math.Max(0, windowSize);
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    Trim(mCal[axis]);
+                    Trim(mRaw[axis]);
+                }
             }
         }
 
         /// <summary>Empties the window, as a new SD file does.</summary>
         public void Reset()
         {
-            for (int axis = 0; axis < 3; axis++)
+            lock (mLock)
             {
-                mCal[axis].Clear();
-                mRaw[axis].Clear();
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    mCal[axis].Clear();
+                    mRaw[axis].Clear();
+                }
             }
         }
 
@@ -89,33 +109,36 @@ namespace ShimmerAPI.Utilities
         /// </summary>
         public double[] Update(double[] calibrated, double[] raw)
         {
-            // A window of 0 is not a window: Java builds no buffers for it.
-            if (WindowSize < 1)
+            lock (mLock)
             {
-                return null;
-            }
-            for (int axis = 0; axis < 3; axis++)
-            {
-                if (mCal[axis].Count == WindowSize)
-                {
-                    mCal[axis].RemoveAt(0);
-                    mRaw[axis].RemoveAt(0);
-                }
-                mCal[axis].Add(calibrated[axis]);
-                mRaw[axis].Add(raw[axis]);
-            }
-            if (mCal[1].Count != WindowSize)
-            {
-                return null;
-            }
-            for (int axis = 0; axis < 3; axis++)
-            {
-                if (!(StandardDeviation(mCal[axis]) < Threshold))
+                // A window of 0 is not a window: Java builds no buffers for it.
+                if (WindowSize < 1)
                 {
                     return null;
                 }
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    if (mCal[axis].Count == WindowSize)
+                    {
+                        mCal[axis].RemoveAt(0);
+                        mRaw[axis].RemoveAt(0);
+                    }
+                    mCal[axis].Add(calibrated[axis]);
+                    mRaw[axis].Add(raw[axis]);
+                }
+                if (mCal[1].Count != WindowSize)
+                {
+                    return null;
+                }
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    if (!(StandardDeviation(mCal[axis]) < mThreshold))
+                    {
+                        return null;
+                    }
+                }
+                return new double[] { Mean(mRaw[0]), Mean(mRaw[1]), Mean(mRaw[2]) };
             }
-            return new double[] { Mean(mRaw[0]), Mean(mRaw[1]), Mean(mRaw[2]) };
         }
 
         /// <summary>Commons Math 2.2 Mean.evaluate: the sum's mean, then a correction pass.</summary>

@@ -282,6 +282,85 @@ namespace ShimmerBluetoothTests
         }
 
         /// <summary>
+        /// An application's own choice stands over bit 29, read at every connect: one that turned
+        /// the calibration on before connecting keeps it on with a device whose bit is clear, and
+        /// one that turned it off keeps it off with a device whose bit is set. Before bit 29 was
+        /// read, the application's call was all that decided.
+        /// </summary>
+        [TestMethod]
+        public void AnApplicationsChoiceStandsOverBit29()
+        {
+            GyroDecoder on = new GyroDecoder((int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R, 51.2);
+            on.SetGyroOnTheFlyCalibration(true, 100, 1.2);
+            on.ApplyDerivedSensors(0);
+            Assert.IsTrue(on.IsGyroOnTheFlyCalEnabled(), "Turned on before connecting, then bit 29 clear");
+            Assert.AreEqual(100, on.OnTheFlyWindowSize, "The application's window too");
+
+            GyroDecoder off = new GyroDecoder((int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R, 51.2);
+            off.SetGyroOnTheFlyCalibration(false);
+            off.ApplyDerivedSensors(1L << 29);
+            Assert.IsFalse(off.IsGyroOnTheFlyCalEnabled(), "Turned off before connecting, then bit 29 set");
+        }
+
+        /// <summary>
+        /// SetGyroOnTheFlyCalibration resizes the window from the application's thread while the
+        /// read thread feeds it samples through BuildMsg. Unguarded, the two threw (collection
+        /// modified, index out of range) within milliseconds, which in ReadData means a "Connection
+        /// lost" disconnect or a dead read thread.
+        /// </summary>
+        [TestMethod]
+        public void ChangingItWhileStreamingIsSafe()
+        {
+            GyroDecoder decoder = new GyroDecoder((int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R, 51.2);
+            decoder.SetGyroOnTheFlyCalibration(true, 60, 1.2);
+            var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            DateTime stop = DateTime.UtcNow.AddSeconds(3);
+            int samples = 0;
+            int changes = 0;
+
+            var reader = new System.Threading.Thread(() =>
+            {
+                while (DateTime.UtcNow < stop)
+                {
+                    try
+                    {
+                        decoder.Decode(samples & 15, samples & 15, samples & 15);
+                        samples++;
+                    }
+                    catch (Exception e)
+                    {
+                        failures.Enqueue(e);
+                    }
+                }
+            });
+            var app = new System.Threading.Thread(() =>
+            {
+                while (DateTime.UtcNow < stop)
+                {
+                    try
+                    {
+                        decoder.SetGyroOnTheFlyCalibration(true, (changes & 1) == 0 ? 20 : 60, 1.2);
+                        changes++;
+                    }
+                    catch (Exception e)
+                    {
+                        failures.Enqueue(e);
+                    }
+                    System.Threading.Thread.Sleep(1);
+                }
+            });
+            reader.Start();
+            app.Start();
+            reader.Join();
+            app.Join();
+
+            Exception first;
+            Assert.IsFalse(failures.TryPeek(out first), failures.Count + " exceptions in " + samples + " samples and "
+                + changes + " changes, the first: " + first);
+            Assert.IsTrue(samples > 1000 && changes > 100, "The two threads overlapped too little to mean anything");
+        }
+
+        /// <summary>
         /// A connected ShimmerLogAndStream (Shimmer3R, LogAndStream 1.1.30) streaming only the gyro, at
         /// the constructor's 51.2 Hz, whose packets go straight through BuildMsg.
         /// </summary>

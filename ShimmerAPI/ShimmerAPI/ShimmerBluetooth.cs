@@ -136,10 +136,19 @@ namespace ShimmerAPI
         protected Boolean Orientation3DEnabled = false;
         /// <summary>
         /// Set from derived-sensor bit 29 whenever the device's derived-sensor bytes are read
-        /// (connecting, or an SD file's header), as the Java driver does, and overridable with
-        /// <see cref="SetGyroOnTheFlyCalibration(bool)"/>.
+        /// (connecting, or an SD file's header), as the Java driver does, unless the application
+        /// has chosen with <see cref="SetGyroOnTheFlyCalibration(bool)"/>
+        /// (<see cref="GyroOnTheFlyAppChoice"/>).
         /// </summary>
         protected Boolean EnableGyroOnTheFlyCalibration = false;
+        /// <summary>
+        /// The on/off the application asked for with SetGyroOnTheFlyCalibration, or null if it has
+        /// not asked. Its choice outlasts a connect: before bit 29 was read, a call made before
+        /// connecting was all that decided, and a connect to a device with the bit clear must not
+        /// quietly turn off a calibration the application turned on. The bit decides only for an
+        /// application that never chose.
+        /// </summary>
+        protected bool? GyroOnTheFlyAppChoice = null;
         /// <summary>A window length the caller asked for; 0 means Java's round(sampling rate).</summary>
         protected int GyroOnTheFlyWindowSizeOverride = 0;
         protected GyroOnTheFlyCalibration GyroOnTheFlyCal = new GyroOnTheFlyCalibration();
@@ -6083,9 +6092,11 @@ namespace ShimmerAPI
 
         /// <summary>
         /// Turns the gyro on-the-fly offset calibration on or off, with the Java driver's window
-        /// (round(sampling rate) samples) and threshold (1.2 deg/s). It is turned on without
-        /// this whenever the device's configuration has derived-sensor bit 29 set, and this
-        /// overrides that until the configuration is next read.
+        /// (round(sampling rate) samples) and threshold (1.2 deg/s). An application that never
+        /// calls this gets it on whenever the device's configuration has derived-sensor bit 29
+        /// set, as in Consensys. Once called, this choice stands over bit 29, on every later
+        /// connect too. It changes nothing on the device: the API does not write bit 29.
+        /// Safe to call while streaming.
         /// </summary>
         public void SetGyroOnTheFlyCalibration(Boolean enable)
         {
@@ -6099,6 +6110,7 @@ namespace ShimmerAPI
         /// </summary>
         public void SetGyroOnTheFlyCalibration(Boolean enable, int bufferSize, double threshold)
         {
+            GyroOnTheFlyAppChoice = enable;
             EnableGyroOnTheFlyCalibration = enable;
             if (enable)
             {
@@ -6110,12 +6122,14 @@ namespace ShimmerAPI
 
         /// <summary>
         /// Takes the on-the-fly calibration's on/off state from derived-sensor bit 29, as the
-        /// Java driver does, and sizes its window if it is on.
+        /// Java driver does, unless the application has chosen (GyroOnTheFlyAppChoice), and
+        /// sizes its window if it is on.
         /// </summary>
         protected void SetDerivedSensors(long derivedSensors)
         {
             DerivedSensors = derivedSensors;
-            EnableGyroOnTheFlyCalibration = GyroOnTheFlyCalibration.IsEnabledInDerivedSensors(derivedSensors);
+            EnableGyroOnTheFlyCalibration = GyroOnTheFlyAppChoice
+                ?? GyroOnTheFlyCalibration.IsEnabledInDerivedSensors(derivedSensors);
             if (EnableGyroOnTheFlyCalibration)
             {
                 SetGyroOnTheFlyWindowSize();
