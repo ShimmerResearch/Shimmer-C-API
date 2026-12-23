@@ -28,7 +28,10 @@ It follows the other Shimmer HILs rather than inventing its own conventions:
 ## Setup
 
 - **A Windows PC with Bluetooth, and Visual Studio** with MSBuild. The runner finds it with `vswhere`.
-- **Pair each unit's Classic side in Windows** (Settings > Bluetooth & devices). BLE needs no pairing.
+- **Pair each unit's Classic side in Windows** (Settings > Bluetooth & devices). BLE needs no pairing,
+  but the unit must be on and advertising: Windows forgets a unit it hasn't heard for a while, and the API
+  then listens for its advertising for up to 10 s before it connects (DEV-1394). A unit that isn't heard in
+  that time fails its BLE items with `Windows knows no BLE device <mac>` in the log.
 - **A bench file** in the firmware HIL's `rig.toml` format. Start from
   [`rig.example.toml`](rig.example.toml). Name each unit by its Bluetooth MAC, never by COM number: the
   suite finds the COM port from the MAC, because Windows reassigns COM numbers.
