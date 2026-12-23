@@ -1,5 +1,6 @@
 ﻿using System;
 using System.IO;
+using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using ShimmerAPI;
 using ShimmerAPI.Utilities;
@@ -288,6 +289,78 @@ namespace ShimmerBluetoothTests
             //Assert.AreEqual(resultT2, 23.26587201654911);
             Assert.AreEqual(Math.Round(bmpX80caldata2[0], 4), 100912.8176);
             Assert.AreEqual(Math.Round(bmpX80caldata2[1], 4), 23.2659);
+            Assert.IsTrue(IsBmp390CalibrationValid);
+        }
+
+        // DEV-1127: BMP390 with no coefficients. A blank block, or none at all, used to produce calibrated garbage.
+        private static readonly byte[] Bmp390BlankZeros = new byte[21];
+        private static readonly byte[] Bmp390BlankFFs = Enumerable.Repeat((byte)0xFF, 21).ToArray();
+
+        [TestMethod]
+        public void TestBMP390_NoCoefficientsReceivedGivesNoCalibratedValues()
+        {
+            Assert.IsFalse(IsBmp390CalibrationValid);
+            Assert.IsNull(CalibratePressure390SensorData(6556928, 8370688));
+        }
+
+        [TestMethod]
+        public void TestBMP390_BlankBlocksAreNotDecoded()
+        {
+            foreach (byte[] blank in new[] { Bmp390BlankZeros, Bmp390BlankFFs })
+            {
+                Assert.IsTrue(IsBlankBmp390CalibrationBlock(blank));
+                CalculateBMP390PressureCalibrationCoefficientsResponse(blank);
+                Assert.IsFalse(IsBmp390CalibrationValid, "a blank block is not coefficients");
+                Assert.AreEqual(0.0, Bmp3QuantizedCalibData_ParP1, "nothing was decoded from it");
+                Assert.IsNull(CalibratePressure390SensorData(6556928, 8370688));
+            }
+            // As the SD header reads it: 22 bytes, the last past the BMP390's 21
+            byte[] sdHeaderBlank = Enumerable.Repeat((byte)0xFF, 21).Concat(new byte[] { 0x00, 0x00, 0x00 }).ToArray();
+            Assert.IsTrue(IsBlankBmp390CalibrationBlock(sdHeaderBlank));
+            Assert.IsTrue(IsBlankBmp390CalibrationBlock(null));
+            Assert.IsTrue(IsBlankBmp390CalibrationBlock(new byte[20]));
+            Assert.IsFalse(IsBlankBmp390CalibrationBlock(Bmp390SdHeaderCalib));
+        }
+
+        [TestMethod]
+        public void TestBMP390_ALaterBlankBlockKeepsTheCoefficients()
+        {
+            CalculateBMP390PressureCalibrationCoefficientsResponse(Bmp390SdHeaderCalib);
+            double[] before = CalibratePressure390SensorData(6556928, 8370688);
+            foreach (byte[] blank in new[] { Bmp390BlankZeros, Bmp390BlankFFs })
+            {
+                CalculateBMP390PressureCalibrationCoefficientsResponse(blank);
+                Assert.IsTrue(IsBmp390CalibrationValid);
+                Assert.AreEqual(7071488, Bmp3QuantizedCalibData_ParT1);
+                CollectionAssert.AreEqual(before, CalibratePressure390SensorData(6556928, 8370688));
+            }
+        }
+
+        [TestMethod]
+        public void TestBMP390_SdLogWithABlankBlockIsUncalibrated()
+        {
+            const int SR48 = (int)ExpansionBoardDetectShimmer3.EXP_BRD_GSR_UNIFIED; // SR48-8-1: BMP390 per the SR number rule
+            byte[] packet = { 0x00, 0x00, 0x00, 0x00, 0xA8, 0x61, 0x00, 0x00, 0x19 }; // timestamp, pressure (0x1B), temperature (0x1A)
+
+            // null leaves the header's block all 0x00
+            foreach (byte[] blank in new[] { null, Bmp390BlankFFs })
+            {
+                AssertSdLog(WriteShimmer3RSdLogTestFile(SR48, 8, 1, blank, packet, 1, 1, 18, 0x02), sdLog =>
+                {
+                    Assert.AreEqual(PRESSURE_SENSOR_BMP390, sdLog.PressureSensorId);
+                    Assert.IsFalse(sdLog.IsBmp390CalibrationValid);
+                    AssertPressureUncalibrated(sdLog.ReadPacketMsg(), 0x61A800, 0x190000);
+                });
+            }
+
+            // A real block still calibrates
+            AssertSdLog(WriteShimmer3RSdLogTestFile(SR48, 8, 1, Bmp390SdHeaderCalib, packet, 1, 1, 18, 0x02), sdLog =>
+            {
+                Assert.IsTrue(sdLog.IsBmp390CalibrationValid);
+                ObjectCluster ojc = sdLog.ReadPacketMsg();
+                Assert.IsNotNull(ojc.GetData(Shimmer3Configuration.SignalNames.PRESSURE, ShimmerConfiguration.SignalFormats.CAL));
+                Assert.IsNotNull(ojc.GetData(Shimmer3Configuration.SignalNames.TEMPERATURE, ShimmerConfiguration.SignalFormats.CAL));
+            });
         }
 
         [TestMethod]

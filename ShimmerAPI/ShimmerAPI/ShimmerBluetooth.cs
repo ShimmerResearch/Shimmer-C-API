@@ -159,9 +159,24 @@ namespace ShimmerAPI
         protected String FirmwareVersionFullName;
         protected List<byte> ListofSensorChannels = new List<byte>();
         protected Boolean Orientation3DEnabled = false;
+        /// <summary>
+        /// Set from derived-sensor bit 29 whenever the device's derived-sensor bytes are read
+        /// (connecting, or an SD file's header), as the Java driver does, unless the application
+        /// has chosen with <see cref="SetGyroOnTheFlyCalibration(bool)"/>
+        /// (<see cref="GyroOnTheFlyAppChoice"/>).
+        /// </summary>
         protected Boolean EnableGyroOnTheFlyCalibration = false;
-        protected int ListSizeGyroOnTheFly = 100;
-        protected double ThresholdGyroOnTheFly = 1.2;
+        /// <summary>
+        /// The on/off the application asked for with SetGyroOnTheFlyCalibration, or null if it has
+        /// not asked. Its choice outlasts a connect: before bit 29 was read, a call made before
+        /// connecting was all that decided, and a connect to a device with the bit clear must not
+        /// quietly turn off a calibration the application turned on. The bit decides only for an
+        /// application that never chose.
+        /// </summary>
+        protected bool? GyroOnTheFlyAppChoice = null;
+        /// <summary>A window length the caller asked for; 0 means Java's round(sampling rate).</summary>
+        protected int GyroOnTheFlyWindowSizeOverride = 0;
+        protected GyroOnTheFlyCalibration GyroOnTheFlyCal = new GyroOnTheFlyCalibration();
         protected int AccelRange;
         protected int GyroRange;
         protected int PressureResolution;
@@ -288,6 +303,15 @@ namespace ShimmerAPI
         public bool FirstSystemTimestamp = true;
         public double FirstSystemTimeStampValue;
         public bool DefaultAccelParams = true;
+        /// <summary>
+        /// True when the low-noise accel calibration read from a Shimmer3, over Bluetooth or from an SD header,
+        /// is the pre-2025 KXTC9-2050 default record: offset 2253 and sensitivity 92, which reads about 17 % high
+        /// (DEV-1526; the rule was agreed on DEV-1521). The record stays in force, so output is unchanged; this
+        /// only says that the unit needs its low-noise accel recalibrated. See <see cref="IsStaleKxtc9DefaultCalibration"/>.
+        /// </summary>
+        public bool IsLnAccelCalibrationStaleDefault { get; private set; }
+        /// <summary>Whether this connection, or this SD file, has already raised <see cref="STALE_LN_ACCEL_DEFAULT_WARNING"/>.</summary>
+        private bool StaleLnAccelWarningRaised;
         public bool DefaultWRAccelParams = true;
         public bool DefaultHighGAccelParams = true;
         public bool DefaultGyroParams = true;
@@ -304,12 +328,6 @@ namespace ShimmerAPI
         protected int SetEnabledSensors = (int)SensorBitmapShimmer2.SENSOR_ACCEL;
         protected int ChipID;
         protected int CompatibilityCode = 0;
-        protected List<double> GyroXCalList = new List<double>();
-        protected List<double> GyroYCalList = new List<double>();
-        protected List<double> GyroZCalList = new List<double>();
-        protected List<double> GyroXRawList = new List<double>();
-        protected List<double> GyroYRawList = new List<double>();
-        protected List<double> GyroZRawList = new List<double>();
 
         protected GradDes3DOrientation OrientationAlgo;
 
@@ -445,7 +463,8 @@ namespace ShimmerAPI
             Exg2_CH2_16Bit = 0x26,
             STRAIN_HIGH = 0x27,
             STRAIN_LOW = 0x28,
-            GsrRaw = 0x1C
+            GsrRaw = 0x1C,
+            SoundLevel = 0x38 // Shimmer3R only
         }
 
         public enum ChannelContentsShimmer2
@@ -588,6 +607,9 @@ namespace ShimmerAPI
             SET_BAUD_RATE_COMMAND = 0x6A,
             BAUD_RATE_COMMAND_RESPONSE = 0X6B,
             GET_BAUD_RATE_COMMAND = 0X6C,
+            SET_DERIVED_CHANNEL_BYTES_COMMAND = 0x6D,
+            DERIVED_CHANNEL_BYTES_RESPONSE = 0x6E,
+            GET_DERIVED_CHANNEL_BYTES_COMMAND = 0x6F,
             DETECT_EXPANSION_BOARD_RESPONSE = 0X65,
             GET_EXPANSION_BOARD_COMMAND = 0x66,
             VBATT_RESPONSE = 0x94,
@@ -727,8 +749,104 @@ namespace ShimmerAPI
         public static readonly double[,] SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KCRB5_2042 = new double[3, 3] { { 83, 0, 0 }, { 0, 83, 0 }, { 0, 0, 83 } };
 
         public static readonly double[,] ALIGNMENT_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KXTC9_2050 = new double[3, 3] { { 0, -1, 0 }, { -1, 0, 0 }, { 0, 0, -1 } };     //Default Values for Accelerometer Calibration
-        public static readonly double[,] OFFSET_VECTOR_ACCEL_LOW_NOISE_SHIMMER3_KXTC9_2050 = new double[3, 1] { { 2253 }, { 2253 }, { 2253 } };                //Default Values for Accelerometer Calibration
-        public static readonly double[,] SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KXTC9_2050 = new double[3, 3] { { 92, 0, 0 }, { 0, 92, 0 }, { 0, 0, 92 } };
+        // DEV-1521. The KXTC9-2050's output is ratiometric to its supply: Kionix specifies zero-g 1.65 V
+        // and 660 mV/g at Vdd = 3.3 V, with an offset and a sensitivity "ratiometric error"
+        // (KXTC9-2050 Specifications Rev. 2, Table 1). Every Shimmer3 board that carries it (SR31-10,
+        // SR47-6, SR48-5, SR49-3) powers it from the same 3.0 V LDO as the MSP430's AVCC, the ADC
+        // reference, so in ADC counts it reads like the KXRB5-2042: zero-g 1.5 V -> 2047, 600 mV/g ->
+        // 83 per m/s2, as the firmware's own default calibration record holds. The old 2253 and 92
+        // assumed a 3.3 V supply and made an uncalibrated unit read gravity about 17 % high.
+        public static readonly double[,] OFFSET_VECTOR_ACCEL_LOW_NOISE_SHIMMER3_KXTC9_2050 = new double[3, 1] { { 2047 }, { 2047 }, { 2047 } };                //Default Values for Accelerometer Calibration
+        public static readonly double[,] SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KXTC9_2050 = new double[3, 3] { { 83, 0, 0 }, { 0, 83, 0 }, { 0, 0, 83 } };
+
+        /// <summary>
+        /// The offset LogAndStream before DEV-4 (log-and-stream-common 8dce5c2, Feb 2025) wrote into a new-IMU
+        /// Shimmer3's own low-noise accel calibration record, per axis: the KXTC9-2050's figure at 3.3 V. Every
+        /// Shimmer3 runs the part from the 3.0 V rail that is also the ADC's reference, where it reads 2047 at
+        /// zero g and 83 counts per m/s2, so a unit first set up then reads gravity about 17 % high (DEV-1521).
+        /// </summary>
+        public const int STALE_KXTC9_DEFAULT_OFFSET = 2253;
+        /// <summary>The sensitivity the same firmware wrote, per axis. See <see cref="STALE_KXTC9_DEFAULT_OFFSET"/>.</summary>
+        public const int STALE_KXTC9_DEFAULT_SENSITIVITY = 92;
+        /// <summary>What the API says, once per connection or SD file, when it finds that record (DEV-1526).</summary>
+        public const string STALE_LN_ACCEL_DEFAULT_WARNING =
+            "This sensor's low-noise accelerometer still has the pre-2025 default calibration " +
+            "(offset 2253, sensitivity 92), which reads about 17 % high on a Shimmer3. Raw data is " +
+            "unaffected. Recalibrate the low-noise accelerometer in Consensys to correct it.";
+        /// <summary>The Kionix low-noise accel's default alignment, which the stale record carries.</summary>
+        private static readonly double[,] KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT = new double[3, 3] { { 0, -1, 0 }, { -1, 0, 0 }, { 0, 0, -1 } };
+
+        /// <summary>
+        /// True when a Shimmer3 low-noise accel calibration is exactly the pre-2025 KXTC9-2050 default: offset
+        /// 2253 and sensitivity 92 on every axis, with the Kionix default alignment (DEV-1526).
+        /// <para>
+        /// Values alone decide it. The firmware wrote the record with a zero timestamp, but a host that wrote
+        /// its own old defaults back to a unit stored the same values with a real one, and either way they are
+        /// wrong for the hardware. A real calibration never lands on exactly these numbers. Apply it to a
+        /// Shimmer3's low-noise accel only: a Shimmer3R's LSM6DSV has nothing to do with it.
+        /// </para>
+        /// <para>
+        /// The rule is to warn, never to substitute: quietly applying 2047/83 instead would change a customer's
+        /// calibrated output after nothing more than an update.
+        /// </para>
+        /// </summary>
+        public static bool IsStaleKxtc9DefaultCalibration(double[,] alignmentMatrix, double[,] sensitivityMatrix, double[,] offsetVector)
+        {
+            if (alignmentMatrix == null || sensitivityMatrix == null || offsetVector == null
+                || alignmentMatrix.GetLength(0) != 3 || alignmentMatrix.GetLength(1) != 3
+                || sensitivityMatrix.GetLength(0) != 3 || sensitivityMatrix.GetLength(1) != 3
+                || offsetVector.GetLength(0) != 3 || offsetVector.GetLength(1) != 1)
+            {
+                return false;
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                if (offsetVector[i, 0] != STALE_KXTC9_DEFAULT_OFFSET || sensitivityMatrix[i, i] != STALE_KXTC9_DEFAULT_SENSITIVITY)
+                {
+                    return false;
+                }
+                for (int j = 0; j < 3; j++)
+                {
+                    if (alignmentMatrix[i, j] != KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT[i, j])
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Record whether the low-noise accel calibration now in force is the stale default record, and say so
+        /// once per connection or SD file when it is (DEV-1526).
+        /// </summary>
+        private void SetLnAccelCalibrationStaleDefault(bool stale)
+        {
+            IsLnAccelCalibrationStaleDefault = stale;
+            if (stale && !StaleLnAccelWarningRaised)
+            {
+                StaleLnAccelWarningRaised = true;
+                Debug.WriteLine(STALE_LN_ACCEL_DEFAULT_WARNING);
+                OnStaleLnAccelCalibrationDefault();
+            }
+        }
+
+        /// <summary>
+        /// Raised once per connection or SD file when the low-noise accel calibration is the stale default
+        /// record (DEV-1526). It goes to <see cref="UICallback"/> as a MSG_IDENTIFIER_NOTIFICATION_MESSAGE
+        /// carrying <see cref="STALE_LN_ACCEL_DEFAULT_WARNING"/>.
+        /// </summary>
+        protected virtual void OnStaleLnAccelCalibrationDefault()
+        {
+            OnNewEvent(new CustomEventArgs((int)ShimmerIdentifier.MSG_IDENTIFIER_NOTIFICATION_MESSAGE, STALE_LN_ACCEL_DEFAULT_WARNING));
+        }
+
+        /// <summary>A new connection starts with nothing known about the calibration, and may warn again.</summary>
+        private void ResetLnAccelCalibrationStaleDefault()
+        {
+            IsLnAccelCalibrationStaleDefault = false;
+            StaleLnAccelWarningRaised = false;
+        }
 
         [System.Obsolete] // As the shimmer 3 sensors are updated, this is made obsolete, and new variables used which indicate the sensor names e.g. LSM303DLHC
         public static readonly double[,] SENSITIVITY_MATRIX_WIDE_RANGE_ACCEL_2G_SHIMMER3 = new double[3, 3] { { 1631, 0, 0 }, { 0, 1631, 0 }, { 0, 0, 1631 } };
@@ -870,6 +988,17 @@ namespace ShimmerAPI
         //EXG
         public byte[] Exg1RegArray = new byte[10];
         public byte[] Exg2RegArray = new byte[10];
+
+        /// <summary>
+        /// The number of BMP390 trim coefficient bytes (NVM_PAR_T1 to NVM_PAR_P11) in the 0xA6 response and the SD header.
+        /// </summary>
+        public const int BMP390_CALIBRATION_COEFFICIENT_BYTES = 21;
+        /// <summary>
+        /// True once a BMP390 coefficient block that isn't blank has been decoded (DEV-1127). Until then the trim fields
+        /// below hold nothing real, so BMP390 pressure and temperature are output RAW only. A later blank block
+        /// leaves coefficients already decoded in place.
+        /// </summary>
+        public bool IsBmp390CalibrationValid { get; private set; }
 
         // Quantized Trim Variables
         public double Bmp3QuantizedCalibData_ParT1;
@@ -1048,7 +1177,10 @@ namespace ShimmerAPI
             {
                 try
                 {
+                    // A log start the last connection never had answered is not this one's (DEV-1431)
+                    mWaitingForStartSDBTACK = false;
                     StreamTimeOutCount = 0;
+                    ResetLnAccelCalibrationStaleDefault();
                     BluetoothCRCMode = BTCRCMode.OFF; //can only be enabled upon connection
                     mLogStartNackEnabled = false; //the firmware clears it on every connect
                     OpenConnection();
@@ -2340,8 +2472,37 @@ namespace ShimmerAPI
             Debug.WriteLine("dig_P7 = " + dig_P7);
             Debug.WriteLine("dig_P8 = " + dig_P8);
         }
+        /// <summary>
+        /// True when a BMP390 coefficient block is missing or blank: all 0x00, or all 0xFF as an SD header leaves it when
+        /// the firmware wrote no coefficients (DEV-1127). Only the 21 coefficient bytes count; the SD header's block is
+        /// read into a longer buffer.
+        /// </summary>
+        public static bool IsBlankBmp390CalibrationBlock(byte[] bufferbyte)
+        {
+            if (bufferbyte == null || bufferbyte.Length < BMP390_CALIBRATION_COEFFICIENT_BYTES)
+            {
+                return true;
+            }
+            bool allZero = true;
+            bool allFF = true;
+            for (int i = 0; i < BMP390_CALIBRATION_COEFFICIENT_BYTES; i++)
+            {
+                allZero &= bufferbyte[i] == 0x00;
+                allFF &= bufferbyte[i] == 0xFF;
+            }
+            return allZero || allFF;
+        }
+
         public void CalculateBMP390PressureCalibrationCoefficientsResponse(byte[] bufferbyte)
         {
+            // DEV-1127: a blank block holds no coefficients. Decoding it would give plausible-looking nonsense
+            // (par_P1 = (0 - 16384) / 2^20, say), so leave whatever is held, valid or not.
+            if (IsBlankBmp390CalibrationBlock(bufferbyte))
+            {
+                Debug.WriteLine("BMP390 calibration block is blank: no coefficients" + (IsBmp390CalibrationValid ? ", keeping the ones held" : ", pressure and temperature are output uncalibrated"));
+                return;
+            }
+            IsBmp390CalibrationValid = true;
             byte[] pressureResoResTest = bufferbyte;
             double tempVar = 0;
 
@@ -2985,6 +3146,9 @@ namespace ShimmerAPI
                 OffsetVectorAccel = offsetVector;
                 SensitivityMatrixAccel = sensitivityMatrix;
                 DefaultAccelParams = false;
+                // DEV-1526: a Shimmer3 still holding the pre-2025 default record keeps it, and is warned about
+                SetLnAccelCalibrationStaleDefault(HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3
+                    && IsStaleKxtc9DefaultCalibration(alignmentMatrix, sensitivityMatrix, offsetVector));
             }
             else if (packetType == (byte)PacketTypeShimmer2.ACCEL_CALIBRATION_RESPONSE && sensitivityMatrix[0, 0] == -1 && (HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER2R || HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER2))
             {
@@ -3012,6 +3176,8 @@ namespace ShimmerAPI
             else if (packetType == (byte)PacketTypeShimmer3.LNACCEL_CALIBRATION_RESPONSE && sensitivityMatrix[0, 0] == -1 && HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3)
             {
                 DefaultAccelParams = true;
+                // A blank record: the API's own defaults apply, which are not the device's stale record (DEV-1526)
+                SetLnAccelCalibrationStaleDefault(false);
                 if (!isShimmer3withUpdatedSensors())
                 {
                     SensitivityMatrixAccel = SENSITIVITY_MATRIX_LOW_NOISE_ACCEL_SHIMMER3_KCRB5_2042;
@@ -3029,6 +3195,7 @@ namespace ShimmerAPI
                 && HardwareVersion == (int)ShimmerBluetooth.ShimmerVersion.SHIMMER3R)
             {
                 DefaultAccelParams = true;
+                SetLnAccelCalibrationStaleDefault(false);
 
                 if (LNAccelRange == 0)
                 {
@@ -4190,6 +4357,14 @@ namespace ShimmerAPI
                         enabledSensors = (enabledSensors | (int)SensorBitmapShimmer3.SENSOR_BRIDGE_AMP);
                     }
                 }
+                else if ((byte)signalid[i] == (byte)0x38 && HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
+                {
+                    // Sound level: int16, little-endian. It has no enabled-sensors bit; the firmware
+                    // turns it on from config byte 233 bit 4, so the channel list is what says it is there.
+                    signalNameArray[i + 1] = Shimmer3RConfiguration.SignalNames.SOUND_LEVEL;
+                    signalDataTypeArray[i + 1] = "i16";
+                    packetSize = packetSize + 2;
+                }
                 else
                 {
                     signalNameArray[i + 1] = "";
@@ -4376,34 +4551,7 @@ namespace ShimmerAPI
                     gyroscope[1] = datatemp[1] * Math.PI / 180;
                     gyroscope[2] = datatemp[2] * Math.PI / 180;
 
-                    if (EnableGyroOnTheFlyCalibration)
-                    {
-                        GyroXRawList.Add(newPacket[iGyroX]);
-                        GyroYRawList.Add(newPacket[iGyroY]);
-                        GyroZRawList.Add(newPacket[iGyroZ]);
-                        if (GyroXRawList.Count > ListSizeGyroOnTheFly)
-                        {
-                            GyroXRawList.RemoveAt(0);
-                            GyroYRawList.RemoveAt(0);
-                            GyroZRawList.RemoveAt(0);
-                        }
-                        GyroXCalList.Add(datatemp[0]);
-                        GyroYCalList.Add(datatemp[1]);
-                        GyroZCalList.Add(datatemp[2]);
-                        if (GyroXCalList.Count > ListSizeGyroOnTheFly)
-                        {
-                            GyroXCalList.RemoveAt(0);
-                            GyroYCalList.RemoveAt(0);
-                            GyroZCalList.RemoveAt(0);
-
-                            if (GetStandardDeviation(GyroXCalList) < ThresholdGyroOnTheFly && GetStandardDeviation(GyroYCalList) < ThresholdGyroOnTheFly && GetStandardDeviation(GyroZCalList) < ThresholdGyroOnTheFly)
-                            {
-                                OffsetVectorGyro[0, 0] = GyroXRawList.Average();
-                                OffsetVectorGyro[1, 0] = GyroYRawList.Average();
-                                OffsetVectorGyro[2, 0] = GyroZRawList.Average();
-                            }
-                        }
-                    }
+                    UpdateGyroOnTheFlyCalibration(datatemp, new double[3] { newPacket[iGyroX], newPacket[iGyroY], newPacket[iGyroZ] });
                 }
                 if (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG) > 0))
                 {
@@ -4953,6 +5101,14 @@ namespace ShimmerAPI
                     objectCluster.Add(Shimmer3Configuration.SignalNames.BRIGE_AMPLIFIER_LOW, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iSGLow]);
                     objectCluster.Add(Shimmer3Configuration.SignalNames.BRIGE_AMPLIFIER_LOW, ShimmerConfiguration.SignalFormats.CAL, ShimmerConfiguration.SignalUnits.MilliVolts, datatemp[1]);
                 }
+                // The sound level has no enabled-sensors bit, so look for its channel instead.
+                // getSignalIndex() can't say "absent": it returns 0, the timestamp's index.
+                int iSoundLevel = Array.IndexOf(SignalNameArray, Shimmer3RConfiguration.SignalNames.SOUND_LEVEL);
+                if (iSoundLevel > 0)
+                {
+                    objectCluster.Add(Shimmer3RConfiguration.SignalNames.SOUND_LEVEL, ShimmerConfiguration.SignalFormats.RAW, ShimmerConfiguration.SignalUnits.NoUnits, newPacket[iSoundLevel]);
+                    objectCluster.Add(Shimmer3RConfiguration.SignalNames.SOUND_LEVEL, ShimmerConfiguration.SignalFormats.CAL, ShimmerConfiguration.SignalUnits.DecibelsA, CalibrateSoundLevel(newPacket[iSoundLevel]));
+                }
                 if ((((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_A_ACCEL) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_D_ACCEL) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_ACCEL_ALT) > 0))
                  && ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_GYRO) > 0) && (((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG) > 0) || ((EnabledSensors & (int)SensorBitmapShimmer3.SENSOR_MAG_ALT) > 0))
                  && Orientation3DEnabled && orientationInputsCalibrated)
@@ -5035,34 +5191,7 @@ namespace ShimmerAPI
                     gyroscope[1] = datatemp[1] * Math.PI / 180;
                     gyroscope[2] = datatemp[2] * Math.PI / 180;
 
-                    if (EnableGyroOnTheFlyCalibration)
-                    {
-                        GyroXRawList.Add(newPacket[iGyroX]);
-                        GyroYRawList.Add(newPacket[iGyroY]);
-                        GyroZRawList.Add(newPacket[iGyroZ]);
-                        if (GyroXRawList.Count > ListSizeGyroOnTheFly)
-                        {
-                            GyroXRawList.RemoveAt(0);
-                            GyroYRawList.RemoveAt(0);
-                            GyroZRawList.RemoveAt(0);
-                        }
-                        GyroXCalList.Add(datatemp[0]);
-                        GyroYCalList.Add(datatemp[1]);
-                        GyroZCalList.Add(datatemp[2]);
-                        if (GyroXCalList.Count > ListSizeGyroOnTheFly)
-                        {
-                            GyroXCalList.RemoveAt(0);
-                            GyroYCalList.RemoveAt(0);
-                            GyroZCalList.RemoveAt(0);
-
-                            if (GetStandardDeviation(GyroXCalList) < ThresholdGyroOnTheFly && GetStandardDeviation(GyroYCalList) < ThresholdGyroOnTheFly && GetStandardDeviation(GyroZCalList) < ThresholdGyroOnTheFly)
-                            {
-                                OffsetVectorGyro[0, 0] = GyroXRawList.Average();
-                                OffsetVectorGyro[1, 0] = GyroYRawList.Average();
-                                OffsetVectorGyro[2, 0] = GyroZRawList.Average();
-                            }
-                        }
-                    }
+                    UpdateGyroOnTheFlyCalibration(datatemp, new double[3] { newPacket[iGyroX], newPacket[iGyroY], newPacket[iGyroZ] });
                 }
                 if (((EnabledSensors & (int)SensorBitmapShimmer2.SENSOR_MAG) > 0))
                 {
@@ -5972,6 +6101,11 @@ namespace ShimmerAPI
                     PacketReceptionRate = 100;
                     KeepObjectCluster = null; //This is important and is required!
                     OrientationAlgo = null;
+                    if (EnableGyroOnTheFlyCalibration)
+                    {
+                        // As the Java driver's initializeAlgorithms: sized for this stream's rate, window kept.
+                        SetGyroOnTheFlyWindowSize();
+                    }
                     mWaitingForStartStreamingACK = true;
                     UnalignedBytesReceived = new List<Byte>();
                     WriteBytes(new byte[1] { (byte)PacketTypeShimmer2.START_STREAMING_COMMAND }, 0, 1);
@@ -6299,13 +6433,99 @@ namespace ShimmerAPI
             return Orientation3DEnabled;
         }
 
+        /// <summary>
+        /// Turns the gyro on-the-fly offset calibration on or off, with the Java driver's window
+        /// (round(sampling rate) samples) and threshold (1.2 deg/s). An application that never
+        /// calls this gets it on whenever the device's configuration has derived-sensor bit 29
+        /// set, as in Consensys. Once called, this choice stands over bit 29, on every later
+        /// connect too. It changes nothing on the device: the API does not write bit 29.
+        /// Safe to call while streaming.
+        /// </summary>
+        public void SetGyroOnTheFlyCalibration(Boolean enable)
+        {
+            SetGyroOnTheFlyCalibration(enable, 0, GyroOnTheFlyCalibration.DEFAULT_THRESHOLD);
+        }
+
+        /// <summary>
+        /// As <see cref="SetGyroOnTheFlyCalibration(bool)"/>, with a window of
+        /// <paramref name="bufferSize"/> samples (0 for round(sampling rate)) and a threshold in
+        /// deg/s. Anything but 0 and 1.2 no longer matches Consensys.
+        /// </summary>
         public void SetGyroOnTheFlyCalibration(Boolean enable, int bufferSize, double threshold)
         {
+            GyroOnTheFlyAppChoice = enable;
             EnableGyroOnTheFlyCalibration = enable;
             if (enable)
             {
-                ListSizeGyroOnTheFly = bufferSize;
-                ThresholdGyroOnTheFly = threshold;
+                GyroOnTheFlyWindowSizeOverride = Math.Max(0, bufferSize);
+                GyroOnTheFlyCal.Threshold = threshold;
+                SetGyroOnTheFlyWindowSize();
+            }
+        }
+
+        /// <summary>
+        /// Takes the on-the-fly calibration's on/off state from derived-sensor bit 29, as the
+        /// Java driver does, unless the application has chosen (GyroOnTheFlyAppChoice), and
+        /// sizes its window if it is on.
+        /// </summary>
+        protected void SetDerivedSensors(long derivedSensors)
+        {
+            DerivedSensors = derivedSensors;
+            EnableGyroOnTheFlyCalibration = GyroOnTheFlyAppChoice
+                ?? GyroOnTheFlyCalibration.IsEnabledInDerivedSensors(derivedSensors);
+            if (EnableGyroOnTheFlyCalibration)
+            {
+                SetGyroOnTheFlyWindowSize();
+            }
+        }
+
+        /// <summary>The derived-sensor bitmap last read from the device or an SD file header.</summary>
+        public long GetDerivedSensors()
+        {
+            return DerivedSensors;
+        }
+
+        /// <summary>
+        /// OnTheFlyGyroOffsetCal.setBufferSizeFromSamplingRate: the window is round(fs) samples,
+        /// unless a caller asked for another size.
+        /// </summary>
+        protected void SetGyroOnTheFlyWindowSize()
+        {
+            int windowSize = GyroOnTheFlyWindowSizeOverride > 0
+                ? GyroOnTheFlyWindowSizeOverride
+                : GyroOnTheFlyCalibration.WindowSizeFromSamplingRate(SamplingRate);
+            if (windowSize != GyroOnTheFlyCal.WindowSize)
+            {
+                GyroOnTheFlyCal.SetWindowSize(windowSize);
+            }
+        }
+
+        /// <summary>
+        /// GyroOnTheFlyCalModule: feeds one sample to the estimator and, when it has a new
+        /// offset, puts it in force from the next sample on.
+        /// <para>
+        /// The window is sized from the sampling rate in force first. The Java driver resizes it
+        /// whenever the rate changes (ShimmerDevice.setSamplingRateShimmer, through
+        /// setSamplingRateAlgorithms), so a rate written after connecting applies to a
+        /// StartStreamingandLog as much as to a StartStreaming. This API sets SamplingRate in many
+        /// places (WriteSamplingRate, the inquiry and sampling-rate replies, an SD header), so the
+        /// window follows it here, before the first sample at a new rate, rather than in each of
+        /// those places.
+        /// </para>
+        /// </summary>
+        protected void UpdateGyroOnTheFlyCalibration(double[] calibrated, double[] raw)
+        {
+            if (!EnableGyroOnTheFlyCalibration)
+            {
+                return;
+            }
+            SetGyroOnTheFlyWindowSize();
+            double[] offset = GyroOnTheFlyCal.Update(calibrated, raw);
+            if (offset != null)
+            {
+                OffsetVectorGyro[0, 0] = offset[0];
+                OffsetVectorGyro[1, 0] = offset[1];
+                OffsetVectorGyro[2, 0] = offset[2];
             }
         }
 
@@ -7004,20 +7224,28 @@ namespace ShimmerAPI
 
         /// <summary>
         /// Rate is set to Hz. Note that when using shimmer ecg/emg, setting the sampling rate also update the configuration bytes on the exg chip. Because of this you should always try to use writesamplingrate after a command such as WriteEXGConfigurations. Unless you are certain you are setting the correct data rate via WriteEXGConfigurations.
+        /// <para>
+        /// A Shimmer3 or Shimmer3R samples at 32768 Hz over a whole divider, so the rate set is the
+        /// one the Java driver sets for <paramref name="rate"/> (<see cref="ShimmerSamplingRate.ToDivider"/>):
+        /// 100 Hz runs at 100.21 Hz (divider 327), 1000 Hz at 1024 Hz. <see cref="GetSamplingRate"/>
+        /// then gives that rate, not the one asked for (DEV-1639).
+        /// </para>
         /// </summary>
-        /// <param name="rate"></param>
+        /// <param name="rate">The rate in Hz.</param>
+        /// <exception cref="ArgumentOutOfRangeException">On a Shimmer3 or Shimmer3R, the rate is not a positive number of Hz.</exception>
         public void WriteSamplingRate(double rate)
         {
-            SamplingRate = rate;
             if (!(HardwareVersion == (int)ShimmerVersion.SHIMMER3) && !(HardwareVersion == (int)ShimmerVersion.SHIMMER3R))
             {
+                SamplingRate = rate;
                 rate = 1024 / rate; //the equivalent hex setting
 
                 WriteBytes(new byte[2] { (byte)PacketTypeShimmer2.SET_SAMPLING_RATE_COMMAND, (byte)Math.Round(rate) }, 0, 2);
             }
             else
             {
-                int samplingByteValue = (int)(32768 / rate);
+                int samplingByteValue = ShimmerSamplingRate.ToDivider(rate);
+                SamplingRate = ShimmerSamplingRate.ToRate(samplingByteValue);
                 WriteBytes(new byte[3] { (byte)PacketTypeShimmer2.SET_SAMPLING_RATE_COMMAND, (byte)(samplingByteValue & 0xFF), (byte)((samplingByteValue >> 8) & 0xFF) }, 0, 3);
             }
             System.Threading.Thread.Sleep(200);
@@ -8084,8 +8312,14 @@ namespace ShimmerAPI
             caldata[1] = T;///10; // TODO divided by 10 in BMP180, needed here?
             return caldata;
         }
+        /// <returns>Pressure (Pa) and temperature (degrees C), or null when no BMP390 coefficients have been decoded
+        /// (<see cref="IsBmp390CalibrationValid"/>), in which case the caller outputs the channels RAW only (DEV-1127)</returns>
         protected double[] CalibratePressure390SensorData(double UP, double UT)
         {
+            if (!IsBmp390CalibrationValid)
+            {
+                return null;
+            }
             double uncompTemp = UT;
             double partialDataT1;
             double partialDataT2;
@@ -8242,6 +8476,25 @@ namespace ShimmerAPI
             return calData;
         }
 
+        /// <summary>
+        /// The raw value the Shimmer3R sends on the sound level channel (0x38) while it has no level:
+        /// before the first level after the microphone capture starts, and while the capture is not
+        /// running.
+        /// </summary>
+        public const int SOUND_LEVEL_NO_LEVEL = -32768;
+
+        /// <summary>
+        /// Converts a raw sound level (0x38, int16 in 0.01 dB(A) steps) to dB(A): NaN for
+        /// <see cref="SOUND_LEVEL_NO_LEVEL"/>, raw / 100 otherwise. The level is the firmware's nominal
+        /// A-weighted SPL, not checked against a calibrated meter. Each value covers 128 ms of audio
+        /// and repeats until the next one; the middle of those 128 ms is 64 to 192 ms before the
+        /// packet's timestamp.
+        /// </summary>
+        public static double CalibrateSoundLevel(long raw)
+        {
+            return raw == SOUND_LEVEL_NO_LEVEL ? double.NaN : raw / 100.0;
+        }
+
         protected double CalibrateU12AdcValue(double uncalibratedData, double offset, double vRefP, double gain)
         {
             double calibratedData = (uncalibratedData - offset) * (((vRefP * 1000) / gain) / 4095);
@@ -8276,16 +8529,10 @@ namespace ShimmerAPI
             return calibratedData;
         }
 
+        /// <summary>The sample standard deviation, as the Java driver's Commons Math computes it.</summary>
         protected double GetStandardDeviation(List<double> doubleList)
         {
-            double average = doubleList.Average();
-            double sumOfDerivation = 0;
-            foreach (double value in doubleList)
-            {
-                sumOfDerivation += (value) * (value);
-            }
-            double sumOfDerivationAverage = sumOfDerivation / doubleList.Count;
-            return Math.Sqrt(sumOfDerivationAverage - (average * average));
+            return GyroOnTheFlyCalibration.StandardDeviation(doubleList);
         }
 
         public void ClearPacketBuffer()
@@ -8605,6 +8852,7 @@ namespace ShimmerAPI
             public static readonly String KiloOhms = "kOhms";
             public static readonly String MicroSiemens = "uSiemens";
             public static readonly String NanoAmpere = "nA";
+            public static readonly String DecibelsA = "dB(A)";
         }
     }
 
@@ -8753,6 +9001,13 @@ namespace ShimmerAPI
             public static readonly String GEN_INT_ADC_A2 = "Internal ADC A2";
             public static readonly String GEN_INT_ADC_A3 = "Internal ADC A3";
             public static readonly String GEN_INT_ADC_A4 = "Internal ADC A4";
+
+            /// <summary>
+            /// Channel 0x38: the A-weighted sound level the firmware computes from the microphone, in
+            /// 0.01 dB(A) steps. CAL is in dB(A), and NaN while the firmware has no level to report.
+            /// LogAndStream_Shimmer3R v1.01.026 is the first release with it.
+            /// </summary>
+            public static readonly String SOUND_LEVEL = "Sound Level";
 
             //3R end
         }

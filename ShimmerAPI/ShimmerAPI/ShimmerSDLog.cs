@@ -114,6 +114,13 @@ namespace ShimmerAPI
         /// by chip ID, or pressure and temperature are output uncalibrated because the sensor ID is unrecognised or no sensor is fitted
         /// </summary>
         public IReadOnlyList<string> PressureSensorWarnings => mPressureSensorWarnings;
+        private readonly List<string> mCalibrationWarnings = new List<string>();
+        /// <summary>
+        /// Warnings about the calibration in the SD header (also written to Debug and raised through UICallback).
+        /// So far, one: a Shimmer3 whose low-noise accel still has the pre-2025 default calibration, which stays
+        /// in force (<see cref="ShimmerBluetooth.STALE_LN_ACCEL_DEFAULT_WARNING"/>, <see cref="ShimmerBluetooth.IsLnAccelCalibrationStaleDefault"/>; DEV-1526)
+        /// </summary>
+        public IReadOnlyList<string> CalibrationWarnings => mCalibrationWarnings;
         protected override bool ShouldAddSystemTimestamp => false;
         public ShimmerSDLog(string filePath)
         {
@@ -256,6 +263,20 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         SamplingRate = rawSamplingRate == 0 ? 0.0 : 32768.0 / rawSamplingRate;
 
         ParseEnabledDerivedSensorsForMaps(byteArrayInfo);
+
+        // Derived-sensor bit 29 turns on the gyro on-the-fly offset calibration, which the
+        // Java driver runs on SD import as over Bluetooth, starting afresh for each file.
+        GyroOnTheFlyCal.Reset();
+        SetDerivedSensors(DerivedSensors);
+        // Bit 29 is in derived byte 3, header byte 217. Firmware before LogAndStream v0.7.1 and
+        // SDLog v0.13.1 has no derived bytes 3-7, so in its files that byte is not a setting
+        // (the header is 0xFF wherever nothing is written). The Java driver takes bytes 3-7 only
+        // from those versions on, and shimmer-host-core does the same, so Consensys leaves the
+        // calibration off for such a file.
+        if (!IsEightByteDerivedSensorsSupported())
+        {
+            EnableGyroOnTheFlyCalibration = false;
+        }
 
         ExpansionBoardId = byteArrayInfo[214];
         ExpansionBoardRev = byteArrayInfo[215];
@@ -653,6 +674,13 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         /// True if the firmware that wrote this file records the pressure sensor ID in the SD header: LogAndStream v1.01.018 on a Shimmer3R
         /// and v1.01.006 on a Shimmer3. The two version lines overlap, so the hardware version is checked as well.
         /// </summary>
+        private bool IsEightByteDerivedSensorsSupported()
+        {
+            // ShimmerVerObject.isSupportedEightByteDerivedSensors, for the firmware this reader takes
+            return compareVersions(FW_IDENTIFIER_LOGANDSTREAM, 0, 7, 1)
+                || compareVersions(FW_IDENTIFIER_SDLOG, 0, 13, 1);
+        }
+
         private bool isSdHeaderPressureSensorIdRecorded()
         {
             if (HardwareVersion == (int)ShimmerVersion.SHIMMER3R)
@@ -670,6 +698,13 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         {
             Debug.WriteLine(warning);
             mPressureSensorWarnings.Add(warning);
+        }
+
+        /// <summary>Once per SD file: the header's low-noise accel calibration is the stale default record (DEV-1526).</summary>
+        protected override void OnStaleLnAccelCalibrationDefault()
+        {
+            mCalibrationWarnings.Add(STALE_LN_ACCEL_DEFAULT_WARNING);
+            base.OnStaleLnAccelCalibrationDefault();
         }
 
         /// <summary>

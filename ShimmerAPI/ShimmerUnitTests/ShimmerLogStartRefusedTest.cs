@@ -193,6 +193,91 @@ namespace ShimmerBluetoothTests
         }
 
         /// <summary>
+        /// A log start whose reply never came is not carried into the next connection. The link is
+        /// lost before the firmware answers START_SDBT_COMMAND, and the application connects again to
+        /// a unit that refuses the first command it is sent, as one with SD sync on refuses every
+        /// command. That refusal is of the command just sent, so it is reported as any other refusal
+        /// and not as a log start, which this connection never asked for.
+        /// </summary>
+        [TestMethod]
+        public void TestALogStartLeftUnansweredIsNotTakenForTheNextConnectionsRefusal()
+        {
+            var device = new ReconnectingDevice();
+            var events = Record(device);
+            device.StartReading();
+            try
+            {
+                device.LoseReplyTo.Add(StartSdbtCommand);
+                device.StartStreamingandLog();
+                Thread.Sleep(200);
+                Assert.AreEqual(0, Volatile.Read(ref events.LogStartsRefused) + Volatile.Read(ref events.OtherRefusals), "Nothing was refused on the first link");
+            }
+            finally
+            {
+                device.StopReadingAndWait();
+            }
+
+            device.LoseReplyTo.Clear();
+            for (int command = 0; command <= 0xFF; command++)
+            {
+                device.Refuse.Add((byte)command);
+            }
+            device.Reconnect(1);
+            Assert.AreEqual(0, Volatile.Read(ref events.LogStartsRefused), "Reported as a log start, which this connection never sent");
+            Assert.AreEqual(1, Volatile.Read(ref events.OtherRefusals), "The refused command was not reported as a refusal");
+        }
+
+        /// <summary>
+        /// A link that can lose the reply to a command, and that the application can connect again
+        /// with Connect() after it is lost. The new link starts with no CRC, as every connection does.
+        /// </summary>
+        sealed class ReconnectingDevice : CrcLinkDevice
+        {
+            /// <summary>Commands the device never answers, as when the link is lost first.</summary>
+            public readonly System.Collections.Generic.HashSet<byte> LoseReplyTo = new System.Collections.Generic.HashSet<byte>();
+            volatile bool open = true;
+            int writesLeft = int.MaxValue;
+
+            public ReconnectingDevice() : base(Shimmer3R, 1, 1, 25, ShimmerBluetooth.BTCRCMode.OFF)
+            {
+            }
+
+            /// <summary>
+            /// Connects again. The new link carries the given number of commands and is then lost too,
+            /// which ends the connect sequence there.
+            /// </summary>
+            public void Reconnect(int writesBeforeTheLinkIsLost)
+            {
+                open = false;
+                writesLeft = writesBeforeTheLinkIsLost;
+                Connect();
+            }
+
+            protected override bool IsConnectionOpen()
+            {
+                return open;
+            }
+
+            protected override void OpenConnection()
+            {
+                open = true;
+            }
+
+            protected override void WriteBytes(byte[] b, int index, int length)
+            {
+                if (writesLeft-- <= 0)
+                {
+                    throw new System.IO.IOException("The link is lost");
+                }
+                if (LoseReplyTo.Contains(b[index]))
+                {
+                    return;
+                }
+                base.WriteBytes(b, index, length);
+            }
+        }
+
+        /// <summary>
         /// Starts as ShimmerSDBT32Feet.StartStreamingandLog does, which the tests cannot build (it needs
         /// 32feet): the API is put into streaming, then START_SDBT_COMMAND is sent.
         /// </summary>

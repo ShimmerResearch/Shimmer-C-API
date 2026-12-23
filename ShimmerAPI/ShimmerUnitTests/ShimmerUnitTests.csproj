@@ -60,6 +60,7 @@
     <Compile Include="ShimmerLogAndStreamS3RSimulatorTest.cs" />
     <Compile Include="ShimmerLogAndStreamS3SimulatorTest.cs" />
     <Compile Include="ShimmerAllCalibrationTest.cs" />
+    <Compile Include="ShimmerStaleKxtc9CalibrationTest.cs" />
     <Compile Include="ShimmerBareAckCrcTest.cs" />
     <Compile Include="ShimmerBluetoothReadData.cs" />
     <Compile Include="ShimmerFailedConnectTest.cs" />
@@ -70,15 +71,20 @@
     <Compile Include="ShimmerLogStartRefusedTest.cs" />
     <Compile Include="ShimmerLogStartNackOptInTest.cs" />
     <Compile Include="ShimmerGsrDecodeTest.cs" />
+    <Compile Include="ShimmerSoundLevelDecodeTest.cs" />
     <Compile Include="ShimmerSDLogLnAccelRangeTest.cs" />
+    <Compile Include="ShimmerKxtc9DefaultCalibrationTest.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="ShimmerTest.cs" />
     <Compile Include="TimestampUnwrapTest.cs" />
     <Compile Include="ShimmerSDLogParseTest.cs" />
+    <Compile Include="ShimmerSamplingRateTest.cs" />
     <Compile Include="TimestampUnwrapVectorsTest.cs" />
     <Compile Include="ShimmerReadDataPacketTest.cs" />
     <Compile Include="ShimmerStreamReadTest.cs" />
     <Compile Include="HilStreamChecksTest.cs" />
+    <Compile Include="GyroOnTheFlyCalibrationTest.cs" />
+    <Compile Include="GyroOnTheFlyVectors.cs" />
     <Compile Include="..\..\tools\hil\ShimmerApiHil\StreamChecks.cs">
       <Link>Hil\StreamChecks.cs</Link>
     </Compile>
