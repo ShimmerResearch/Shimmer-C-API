@@ -69,6 +69,7 @@
     <Compile Include="ShimmerCrcSwitchTest.cs" />
     <Compile Include="ShimmerNackTest.cs" />
     <Compile Include="ShimmerLogStartRefusedTest.cs" />
+    <Compile Include="ShimmerLogStartNackOptInTest.cs" />
     <Compile Include="ShimmerGsrDecodeTest.cs" />
     <Compile Include="ShimmerSoundLevelDecodeTest.cs" />
     <Compile Include="ShimmerSDLogLnAccelRangeTest.cs" />
