@@ -37,7 +37,7 @@ namespace ShimmerApiHil
         public const double RolloverSeconds = 600;
         /// <summary>How long link.idle_start leaves the link idle before it starts streaming.</summary>
         public const double IdleSeconds = 60;
-        /// <summary>The slowest start link.idle_start accepts after the wait, as the shimmer-logandstream
+        /// <summary>The slowest start link.idle_start accepts after the wait, as the shimmer-host-core
         /// HIL's classic.idle_start does.</summary>
         public const double IdleStartLimitMs = 500;
         public const double InStreamSeconds = 20;
@@ -46,7 +46,7 @@ namespace ShimmerApiHil
         public const int ReplyTimeoutMs = 3000;
         public const int OverlapTimeoutMs = 5000;
         public const double StartOnConnectedSeconds = 10;
-        /// <summary>The rates config.sampling_rate writes, as the shimmer-logandstream HIL's does.</summary>
+        /// <summary>The rates config.sampling_rate writes, as the shimmer-host-core HIL's does.</summary>
         public static readonly double[] SamplingRatesHz = { 51.2, 256, 512 };
         public const double RateSeconds = 5;
         public const double AppThreadsSeconds = 20;
@@ -513,7 +513,7 @@ namespace ShimmerApiHil
 
         /// <summary>
         /// Several rates written in turn, each judged by the rate the unit's own timestamps give, as the
-        /// shimmer-logandstream HIL's config.sampling_rate does. Then the suite's rate goes back, so the
+        /// shimmer-host-core HIL's config.sampling_rate does. Then the suite's rate goes back, so the
         /// next run finds the unit as <see cref="Link.Configure"/> leaves it.
         /// </summary>
         static void SamplingRates(Case c, Session s)

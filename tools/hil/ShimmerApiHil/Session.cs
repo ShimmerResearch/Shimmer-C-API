@@ -15,7 +15,7 @@ namespace ShimmerApiHil
     /// <summary>
     /// Runs the items on the bench and keeps the results. An item's status is the worst of its runs,
     /// fail > not_covered > pass, as in the firmware HIL (log-and-stream-common Test/hil/hil_report.py)
-    /// and the shimmer-logandstream HIL: a pass on one unit does not hide a failure on another. A run
+    /// and the shimmer-host-core HIL: a pass on one unit does not hide a failure on another. A run
     /// the bench cannot make (a transport the unit does not list, a combination the rig names as a
     /// known issue) is not_covered, with why.
     /// </summary>
@@ -404,7 +404,7 @@ namespace ShimmerApiHil
             return results.Values.OrderBy(r => (string)r["id"]).Select(r => new KeyValuePair<string, string>((string)r["id"], (string)r["status"]));
         }
 
-        /// <summary>The report, in the shimmer-logandstream HIL's structure (its conftest.py), so the
+        /// <summary>The report, in the shimmer-host-core HIL's structure (its conftest.py), so the
         /// suites' reports read alike.</summary>
         public string WriteReport()
         {

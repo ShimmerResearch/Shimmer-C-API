@@ -63,9 +63,9 @@ namespace ShimmerApiHil
 
     /// <summary>
     /// The bench, from the firmware HIL's rig.toml format (log-and-stream-common Test/hil), as the
-    /// shimmer-logandstream HIL reads it: one bench file can serve every suite. Keys this suite does
+    /// shimmer-host-core HIL reads it: one bench file can serve every suite. Keys this suite does
     /// not use are ignored. Its own keys are a unit's transports, accel_tolerance_ms2 and
-    /// known_issues, and the bench's settle_seconds, all as the shimmer-logandstream suite has them.
+    /// known_issues, and the bench's settle_seconds, all as the shimmer-host-core suite has them.
     /// </summary>
     public sealed class Rig
     {

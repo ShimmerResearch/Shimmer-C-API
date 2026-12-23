@@ -6,7 +6,7 @@ using System.Linq;
 namespace ShimmerApiHil
 {
     /// <summary>
-    /// The checks on a stream, as the Android HIL and the shimmer-logandstream HIL make them (its
+    /// The checks on a stream, as the Android HIL and the shimmer-host-core HIL make them (its
     /// hil/checks.py, which this mirrors): loss and rate by the unit's own timestamps, so that a loss
     /// is a gap in its sequence rather than the PC's scheduling; silence on the link; and the accel of
     /// a unit lying still. No hardware here, so StreamChecksTest runs it in CI.

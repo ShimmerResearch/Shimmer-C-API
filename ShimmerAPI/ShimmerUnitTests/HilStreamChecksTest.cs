@@ -7,7 +7,7 @@ namespace ShimmerBluetoothTests
 {
     /// <summary>
     /// The hardware suite's stream checks (tools/hil/ShimmerApiHil/StreamChecks.cs) on made-up
-    /// streams, so they run in CI without hardware. The first four mirror the shimmer-logandstream
+    /// streams, so they run in CI without hardware. The first four mirror the shimmer-host-core
     /// HIL's hil/test_checks.py case for case: the two suites judge streams the same way.
     /// </summary>
     [TestClass]
