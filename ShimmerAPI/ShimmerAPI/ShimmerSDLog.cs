@@ -114,6 +114,13 @@ namespace ShimmerAPI
         /// by chip ID, or pressure and temperature are output uncalibrated because the sensor ID is unrecognised or no sensor is fitted
         /// </summary>
         public IReadOnlyList<string> PressureSensorWarnings => mPressureSensorWarnings;
+        private readonly List<string> mCalibrationWarnings = new List<string>();
+        /// <summary>
+        /// Warnings about the calibration in the SD header (also written to Debug and raised through UICallback).
+        /// So far, one: a Shimmer3 whose low-noise accel still has the pre-2025 default calibration, which stays
+        /// in force (<see cref="ShimmerBluetooth.STALE_LN_ACCEL_DEFAULT_WARNING"/>, <see cref="ShimmerBluetooth.IsLnAccelCalibrationStaleDefault"/>; DEV-1526)
+        /// </summary>
+        public IReadOnlyList<string> CalibrationWarnings => mCalibrationWarnings;
         protected override bool ShouldAddSystemTimestamp => false;
         public ShimmerSDLog(string filePath)
         {
@@ -670,6 +677,13 @@ public void ProcessSDLogHeader(byte[] byteArrayInfo)
         {
             Debug.WriteLine(warning);
             mPressureSensorWarnings.Add(warning);
+        }
+
+        /// <summary>Once per SD file: the header's low-noise accel calibration is the stale default record (DEV-1526).</summary>
+        protected override void OnStaleLnAccelCalibrationDefault()
+        {
+            mCalibrationWarnings.Add(STALE_LN_ACCEL_DEFAULT_WARNING);
+            base.OnStaleLnAccelCalibrationDefault();
         }
 
         /// <summary>

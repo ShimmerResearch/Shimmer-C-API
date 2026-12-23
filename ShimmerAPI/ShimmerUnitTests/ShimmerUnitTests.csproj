@@ -60,6 +60,7 @@
     <Compile Include="ShimmerLogAndStreamS3RSimulatorTest.cs" />
     <Compile Include="ShimmerLogAndStreamS3SimulatorTest.cs" />
     <Compile Include="ShimmerAllCalibrationTest.cs" />
+    <Compile Include="ShimmerStaleKxtc9CalibrationTest.cs" />
     <Compile Include="ShimmerBareAckCrcTest.cs" />
     <Compile Include="ShimmerBluetoothReadData.cs" />
     <Compile Include="ShimmerFailedConnectTest.cs" />
