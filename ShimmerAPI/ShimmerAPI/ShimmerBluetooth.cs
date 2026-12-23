@@ -1028,6 +1028,8 @@ namespace ShimmerAPI
             {
                 try
                 {
+                    // A log start the last connection never had answered is not this one's (DEV-1431)
+                    mWaitingForStartSDBTACK = false;
                     StreamTimeOutCount = 0;
                     BluetoothCRCMode = BTCRCMode.OFF; //can only be enabled upon connection
                     OpenConnection();
