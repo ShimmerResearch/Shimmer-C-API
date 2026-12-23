@@ -2,11 +2,11 @@
 
 The Shimmer C# API is used to control and stream data from both a Verisense Device and a Shimmer3 Bluetooth Device running LogAndStream firmware. 
 ## Shimmer 3R
-Shimmer3R is currently supported from [release v1.3](https://github.com/ShimmerEngineering/Shimmer-C-API/releases/tag/v1.3) onwards. Currently only ShimmerCapture example has been tested with the Shimmer3R. Integration Notes can be found [here](https://github.com/ShimmerEngineering/Shimmer-C-API/wiki/Shimmer3R-Integration-Notes).
+Shimmer3R is currently supported from [release v1.3](https://github.com/ShimmerResearch/Shimmer-C-API/releases/tag/v1.3) onwards. Currently only ShimmerCapture example has been tested with the Shimmer3R. Integration Notes can be found [here](https://github.com/ShimmerResearch/Shimmer-C-API/wiki/Shimmer3R-Integration-Notes).
 Should you have any further inquiries please contact us.
 
 ## Verisense
-As a starting point please refer to the [readme](https://github.com/ShimmerEngineering/Shimmer-C-API/blob/master/ShimmerBLE) and [wiki](https://github.com/ShimmerEngineering/Shimmer-C-API/wiki/Verisense-General)
+As a starting point please refer to the [readme](https://github.com/ShimmerResearch/Shimmer-C-API/blob/master/ShimmerBLE) and [wiki](https://github.com/ShimmerResearch/Shimmer-C-API/wiki/Verisense-General)
 
 ## Shimmer 3
 **First open the ShimmerAPI solution. The examples will be opened along with the ShimmerAPI project. Build the ShimmerAPI first before proceeding to using the examples as the examples references the ShimmerAPI dll**.
@@ -40,8 +40,8 @@ NOTE: The ShimmerClosedLibrary provides
 - PPG to Heart Rate/Inter Beat Interval(IBI) algorithm
 
 NOTE: Currently we are in the process of updating to the use of .net standard, previous .net framework versions can be found in the links below
-- [NET3.5](https://github.com/ShimmerEngineering/Shimmer-C-API/tree/NET3.5) 
-- [NET4.5](https://github.com/ShimmerEngineering/Shimmer-C-API/tree/NET4.5)
+- [NET3.5](https://github.com/ShimmerResearch/Shimmer-C-API/tree/NET3.5) 
+- [NET4.5](https://github.com/ShimmerResearch/Shimmer-C-API/tree/NET4.5)
 
 
 User's should note that IBI derived from ECG is more accurate than IBI derived from PPG.
